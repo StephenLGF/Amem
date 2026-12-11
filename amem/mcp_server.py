@@ -1,0 +1,483 @@
+"""Zero-dependency stdio MCP server for the standalone Obsidian shared memory vault."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Any, TextIO
+
+from amem import __version__
+from amem.history import ALL_SOURCES, sync_history
+from amem.store import (
+    daily_note_path,
+    log_daily_progress,
+    promote_note,
+    remember_fact,
+    resolve_memory_repo,
+    search_memory,
+)
+
+DEFAULT_PROTOCOL_VERSION = "2024-11-05"
+
+SERVER_INSTRUCTIONS = (
+    "Personal external memory (exocortex) in Obsidian (~/agent-memory) shared across Antigravity, Codex, Claude Code, and DSH. "
+    "Tracks three pillars: (1) What the user READ (external PRDs/specs -> docs_register role='prd'|'ref' with structured body in docs/refs/); "
+    "(2) What the user DID (code commits/diffstats + authored docs/tables/PRs -> daily_log & docs_register role='output'); "
+    "(3) What the user LEARNED (corrections from discussions/reviews -> memory_save topic='learnings' with before/summary; "
+    "project feature specs -> memory_save topic='projects/<repo>' section='<feature>', evergreen & Git-tracked, never linking to daily/). "
+    "Always call docs_search first when asked where a doc/PRD/table/PR is. Never store secrets."
+)
+
+TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "memory_search",
+        "description": (
+            "Search the shared Obsidian vault across curated memory (MEMORY.md/projects), daily notes, "
+            "parent sessions, archived conversation history, and TB task notes."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Case-insensitive keywords (space-separated AND)."},
+                "scope": {
+                    "type": "string",
+                    "enum": ["all", "docs", "memory", "daily", "sessions", "history", "tasks"],
+                    "default": "all",
+                },
+                "workspace": {"type": "string", "description": "Optional workspace path or project name filter."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 15},
+            },
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
+    },
+    {
+        "name": "memory_query",
+        "description": "Search local evidence immediately. Set use_model=true only when amem should compose an answer. Supports explicit read-only Git, Gitee PR, and Tomato lookups.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["query"],
+            "properties": {
+                "query": {"type": "string"},
+                "keywords": {"type": "string"},
+                "project": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 30, "default": 8},
+                "use_model": {"type": "boolean", "default": False},
+                "repo": {"type": "string"},
+                "commit": {"type": "string"},
+                "branch": {"type": "string"},
+                "pr": {"type": "string"},
+                "pr_repo": {"type": "string"},
+                "card": {"type": "string"},
+                "profile": {"type": "string"}
+            },
+            "additionalProperties": False
+        },
+        "annotations": {"readOnlyHint": True}
+    },
+    {
+        "name": "memory_save",
+        "description": (
+            "Save a durable long-term decision, preference, or verified finding into ~/agent-memory/projects/<repo>.md "
+            "(or a custom topic). Optional long body is saved into sessions/ with Obsidian backlinks."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "required": ["title", "summary"],
+            "properties": {
+                "title": {"type": "string"},
+                "summary": {"type": "string"},
+                "topic": {"type": "string", "description": "e.g. projects/tb, projects/plugin-test-manager, or 'learnings' for personal corrections/lessons."},
+                "section": {"type": "string", "description": "Optional feature module or learning category heading (## <section>)."},
+                "before": {"type": "string", "description": "Optional prior assumption that was corrected (formats as '原认知：... → 纠正/结论：...')."},
+                "workspace": {"type": "string"},
+                "scope": {"type": "string"},
+                "agent": {"type": "string", "default": "antigravity"},
+                "source": {"type": "string"},
+                "body": {"type": "string", "description": "Optional detailed Markdown note stored in sessions/."},
+                "key": {"type": "string"},
+                "commit": {"type": "boolean", "default": False},
+            },
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False},
+    },
+    {
+        "name": "daily_log",
+        "description": (
+            "Record or update today's high-signal work progress/milestone in daily/YYYY-MM-DD.md. "
+            "Pass a stable key to update an existing bullet (e.g. doing -> done) without duplicates."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "required": ["title"],
+            "properties": {
+                "title": {"type": "string"},
+                "summary": {"type": "string"},
+                "project": {"type": "string"},
+                "workspace": {"type": "string"},
+                "status": {"type": "string", "enum": ["done", "doing", "in_progress", "todo", "blocked"], "default": "done"},
+                "agent": {"type": "string", "default": "antigravity"},
+                "source": {"type": "string"},
+                "key": {"type": "string"},
+                "date": {"type": "string", "description": "Optional YYYY-MM-DD (default: today)."},
+            },
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False},
+    },
+    {
+        "name": "daily_show",
+        "description": "Read a specific day's Obsidian daily progress note (default: today).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "date": {"type": "string", "description": "Optional YYYY-MM-DD (default: today)."},
+            },
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
+    },
+    {
+        "name": "memory_promote",
+        "description": "Promote a task or history note inside ~/agent-memory into curated long-term memory.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["note_ref"],
+            "properties": {
+                "note_ref": {"type": "string", "description": "Task ID, history short ID, or relative path (e.g. tasks/tb-... or history/antigravity/...)."},
+                "summary": {"type": "string"},
+                "topic": {"type": "string"},
+                "scope": {"type": "string"},
+                "commit": {"type": "boolean", "default": False},
+            },
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False},
+    },
+    {
+        "name": "history_sync",
+        "description": (
+            "Incrementally archive local Antigravity/Codex/Claude/DSH/TB histories into ~/agent-memory/history, "
+            "extract conversation process & deliverables, and update daily code/commit stats."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "sources": {
+                    "type": "array",
+                    "items": {"type": "string", "enum": list(ALL_SOURCES)},
+                },
+                "since": {"type": "string", "description": "Optional YYYY-MM-DD lower bound."},
+            },
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False},
+    },
+    {
+        "name": "git_report",
+        "description": (
+            "Collect exact per-repo Git commits (SHA, time, subject, files, +ins/-del) and uncommitted diffstats "
+            "for one or more workspaces on a given YYYY-MM-DD date."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "required": ["repos"],
+            "properties": {
+                "repos": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+                "date": {"type": "string", "description": "Optional YYYY-MM-DD (default: today)."},
+                "include_uncommitted": {"type": "boolean"},
+            },
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
+    },
+    {
+        "name": "docs_register",
+        "description": (
+            "Register or update a Feishu doc/base/sheet/wiki, local tech doc, PR (role='output'), or an external "
+            "requirement doc/PRD/reference spec (role='prd'|'ref') in ~/agent-memory/docs/INDEX.md. "
+            "Pass body for PRDs/refs to save a distilled structured summary note under docs/refs/<slug>.md."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "required": ["title", "location"],
+            "properties": {
+                "title": {"type": "string", "description": "Clear document, PRD, or table name."},
+                "location": {"type": "string", "description": "Feishu/PR URL or absolute local file path."},
+                "kind": {
+                    "type": "string",
+                    "enum": ["auto", "feishu-doc", "feishu-base", "feishu-sheet", "feishu-wiki", "feishu-minutes", "feishu-slides", "local-doc", "pr", "link"],
+                    "default": "auto",
+                },
+                "role": {
+                    "type": "string",
+                    "enum": ["output", "prd", "ref"],
+                    "default": "output",
+                    "description": "output=user/agent authored deliverable; prd=input requirement doc; ref=external reference/spec.",
+                },
+                "summary": {"type": "string", "description": "One-line description of what this doc covers."},
+                "body": {
+                    "type": "string",
+                    "description": "Optional structured Markdown summary (recommended for PRDs/refs) saved to docs/refs/<slug>.md.",
+                },
+                "aliases": {"type": "string", "description": "Comma-separated search aliases/keywords."},
+                "project": {"type": "string"},
+                "workspace": {"type": "string"},
+                "source": {"type": "string"},
+                "extra_links": {"type": "array", "items": {"type": "string"}},
+                "key": {"type": "string", "description": "Optional stable key to update an existing entry & ref note in place."},
+                "agent": {"type": "string", "default": "antigravity"},
+                "commit": {"type": "boolean", "default": False},
+            },
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False},
+    },
+    {
+        "name": "docs_search",
+        "description": (
+            "Instantly search the cross-project horizontal document index (~/agent-memory/docs/INDEX.md) "
+            "and structured PRD/ref briefs (docs/refs/) by title, alias, keyword, kind, role, or project."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Keywords or document alias (fuzzy Chinese supported)."},
+                "kind": {"type": "string", "default": "all", "description": "all, feishu, feishu-base, feishu-doc, local-doc, pr, ..."},
+                "role": {"type": "string", "default": "all", "description": "all, output, input, prd, ref"},
+                "project": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20},
+            },
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
+    },
+]
+
+
+def call_tool(name: str, arguments: dict[str, Any] | None, memory_repo: Path) -> tuple[dict[str, Any], bool]:
+    args = arguments if isinstance(arguments, dict) else {}
+    if name == "memory_search":
+        raw_limit = args.get("limit", 15)
+        if isinstance(raw_limit, bool) or not isinstance(raw_limit, int) or raw_limit < 1:
+            raise ValueError("limit 必须是正整数")
+        return search_memory(
+            query=str(args.get("query") or ""),
+            workspace=str(args.get("workspace") or ""),
+            scope=str(args.get("scope") or "all"),
+            limit=min(raw_limit, 50),
+            memory_repo=memory_repo,
+        ), False
+    if name == "memory_query":
+        from amem.knowledge import answer
+        from amem.live_evidence import collect_live
+
+        query = args.get("query")
+        if not isinstance(query, str) or not query.strip():
+            raise ValueError("query 不能为空")
+        limit = args.get("limit", 8)
+        if type(limit) is not int or not 1 <= limit <= 30:
+            raise ValueError("limit 取值 1–30")
+        live_fields = ("repo", "commit", "branch", "pr", "pr_repo", "card", "profile")
+        live = collect_live(**{field: str(args.get(field) or "") for field in live_fields})
+        return answer(
+            query, repo=memory_repo, keywords=str(args.get("keywords") or ""),
+            project=str(args.get("project") or ""), limit=limit,
+            use_model=args.get("use_model", False) is True, live=live,
+        ), False
+    if name == "memory_save":
+        return remember_fact(
+            str(args.get("title") or ""),
+            str(args.get("summary") or ""),
+            topic=args.get("topic"),
+            section=args.get("section"),
+            before=args.get("before"),
+            workspace=args.get("workspace"),
+            scope=args.get("scope"),
+            agent=str(args.get("agent") or "antigravity"),
+            source=args.get("source"),
+            body=args.get("body"),
+            key=args.get("key"),
+            memory_repo=memory_repo,
+            commit=bool(args.get("commit", False)),
+        ), False
+    if name == "daily_log":
+        return log_daily_progress(
+            str(args.get("title") or ""),
+            summary=args.get("summary"),
+            project=args.get("project"),
+            workspace=args.get("workspace"),
+            status=str(args.get("status") or "done"),
+            agent=str(args.get("agent") or "antigravity"),
+            source=args.get("source"),
+            key=args.get("key"),
+            date=args.get("date"),
+            memory_repo=memory_repo,
+        ), False
+    if name == "daily_show":
+        path = daily_note_path(args.get("date"), memory_repo=memory_repo)
+        exists = path.is_file()
+        return {
+            "path": str(path),
+            "exists": exists,
+            "content": path.read_text(encoding="utf-8") if exists else "",
+        }, False
+    if name == "memory_promote":
+        return promote_note(
+            str(args.get("note_ref") or ""),
+            summary=args.get("summary"),
+            topic=args.get("topic"),
+            scope=args.get("scope"),
+            memory_repo=memory_repo,
+            commit=bool(args.get("commit", False)),
+        ), False
+    if name == "history_sync":
+        sources = args.get("sources") or list(ALL_SOURCES)
+        return sync_history(sources=sources, since=args.get("since"), memory_repo=memory_repo), False
+    if name == "git_report":
+        from amem.git_stats import collect_git_report
+        from amem.store import _today_str
+
+        repos = args.get("repos")
+        if not isinstance(repos, list) or not repos:
+            raise ValueError("repos 必须是非空路径数组")
+        day = _today_str(args.get("date"))
+        inc = args.get("include_uncommitted")
+        return {
+            "date": day,
+            "repos": collect_git_report(repos, day, include_uncommitted=bool(inc) if inc is not None else None),
+        }, False
+    if name == "docs_register":
+        from amem.docs_index import register_doc
+
+        return register_doc(
+            str(args.get("title") or ""),
+            str(args.get("location") or ""),
+            kind=str(args.get("kind") or "auto"),
+            role=str(args.get("role") or "output"),
+            summary=str(args.get("summary") or ""),
+            body=args.get("body"),
+            aliases=args.get("aliases"),
+            project=args.get("project"),
+            workspace=args.get("workspace"),
+            source=args.get("source"),
+            extra_links=args.get("extra_links"),
+            key=args.get("key"),
+            agent=str(args.get("agent") or "antigravity"),
+            memory_repo=memory_repo,
+            commit=bool(args.get("commit", False)),
+        ), False
+    if name == "docs_search":
+        from amem.docs_index import search_docs
+
+        raw_limit = args.get("limit", 20)
+        if isinstance(raw_limit, bool) or not isinstance(raw_limit, int) or raw_limit < 1:
+            raise ValueError("limit 必须是正整数")
+        return search_docs(
+            query=str(args.get("query") or ""),
+            kind=str(args.get("kind") or "all"),
+            role=str(args.get("role") or "all"),
+            project=str(args.get("project") or ""),
+            limit=min(raw_limit, 100),
+            memory_repo=memory_repo,
+        ), False
+    raise KeyError(f"unknown tool: {name}")
+
+
+def handle_message(message: dict[str, Any], memory_repo: Path) -> dict[str, Any] | None:
+    msg_id = message.get("id")
+    is_notification = "id" not in message
+    method = message.get("method")
+    params = message.get("params") if isinstance(message.get("params"), dict) else {}
+
+    if not isinstance(method, str):
+        if is_notification:
+            return None
+        return {"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32600, "message": "Invalid Request"}}
+    if method.startswith("notifications/"):
+        return None
+    if method == "initialize":
+        req = params.get("protocolVersion")
+        protocol = req if isinstance(req, str) and req.strip() else DEFAULT_PROTOCOL_VERSION
+        return {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {
+                "protocolVersion": protocol,
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "amem", "version": __version__},
+                "instructions": SERVER_INSTRUCTIONS,
+            },
+        }
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": msg_id, "result": {}}
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": msg_id, "result": {"tools": TOOLS}}
+    if method == "tools/call":
+        tool_name = params.get("name")
+        tool_args = params.get("arguments")
+        if not isinstance(tool_name, str) or not tool_name:
+            return {"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32602, "message": "missing tool name"}}
+        try:
+            payload, is_error = call_tool(tool_name, tool_args, memory_repo)
+        except KeyError as exc:
+            return {"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32602, "message": str(exc)}}
+        except (ValueError, FileNotFoundError, OSError, json.JSONDecodeError) as exc:
+            payload, is_error = {"error": str(exc)}, True
+        return {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {
+                "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}],
+                "isError": is_error,
+            },
+        }
+    if is_notification:
+        return None
+    return {"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32601, "message": f"Method not found: {method}"}}
+
+
+def serve_stdio(
+    memory_repo: Path,
+    *,
+    stdin: TextIO | None = None,
+    stdout: TextIO | None = None,
+) -> int:
+    in_stream = sys.stdin if stdin is None else stdin
+    out_stream = sys.stdout if stdout is None else stdout
+    for raw_line in in_stream:
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            message = json.loads(line)
+        except json.JSONDecodeError as exc:
+            response: dict[str, Any] | None = {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": -32700, "message": f"Parse error: {exc}"},
+            }
+        else:
+            response = (
+                handle_message(message, memory_repo)
+                if isinstance(message, dict)
+                else {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "expected object"}}
+            )
+        if response is not None:
+            out_stream.write(json.dumps(response, ensure_ascii=False) + "\n")
+            out_stream.flush()
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="amem mcp", description="Run the standalone Obsidian memory MCP server")
+    parser.add_argument("--memory-repo", help="Agent Memory Repo directory (default: AMEM_REPO or ~/agent-memory)")
+    args = parser.parse_args(argv)
+    repo = resolve_memory_repo(args.memory_repo)
+    try:
+        return serve_stdio(repo)
+    except KeyboardInterrupt:
+        return 0
