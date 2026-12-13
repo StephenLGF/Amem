@@ -1,4 +1,4 @@
-"""Standalone conversation history archiver for Antigravity, Codex, Claude Code, DSH, and TB."""
+"""Standalone conversation history archiver for local agents and TB."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 from urllib.parse import unquote, urlparse
@@ -28,9 +29,7 @@ from amem.store import (
     resolve_memory_repo,
 )
 
-ALL_SOURCES = ("antigravity", "codex", "claude", "dsh", "tb")
-MAX_TURN_CHARS = 12000
-MAX_TURNS_PER_CONVERSATION = 200
+ALL_SOURCES = ("antigravity", "codex", "claude", "cursor", "dsh", "openclaw", "tb")
 
 _TEMP_PATH_MARKERS = (
     "/private/tmp",
@@ -179,6 +178,8 @@ class ConversationRecord:
     @property
     def short_id(self) -> str:
         clean = re.sub(r"[^0-9A-Za-z_-]+", "", self.conv_id)
+        if self.agent in {"cursor", "openclaw"}:
+            return (clean or "unknown").lower()
         if clean.startswith("session-"):
             clean = clean[len("session-"):]
         return (clean[:8] or "unknown").lower()
@@ -274,11 +275,7 @@ def _extract_text_blocks(content: Any, *, allow_types: tuple[str, ...]) -> str:
 
 
 def _clip_turn(text: str) -> str:
-    redacted = redact_text(text.strip())
-    if len(redacted) <= MAX_TURN_CHARS:
-        return redacted
-    omitted = len(redacted) - MAX_TURN_CHARS
-    return redacted[:MAX_TURN_CHARS].rstrip() + f"\n\n…[已截断 {omitted} 字符]"
+    return redact_text(text.strip())
 
 
 @contextmanager
@@ -739,6 +736,128 @@ def collect_claude(home: Path, *, task_sessions: dict[str, str] | None = None) -
 
 
 # ---------------------------------------------------------------------------
+# Cursor Desktop
+# ---------------------------------------------------------------------------
+
+def _cursor_json(raw: str | bytes) -> Any:
+    try:
+        return json.loads(raw)
+    except (ValueError, TypeError):
+        return None
+
+
+def collect_cursor(home: Path) -> list[ConversationRecord]:
+    user_dir = home / "Library" / "Application Support" / "Cursor" / "User"
+    db_path = user_dir / "globalStorage" / "state.vscdb"
+    metadata: dict[str, dict] = {}
+    headers: dict[str, list] = {}
+    bubbles: dict[str, dict[str, ConversationTurn]] = {}
+    if db_path.is_file():
+        conn = sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)
+        try:
+            conn.execute("BEGIN")
+            for key, raw in conn.execute(
+                "SELECT key, value FROM cursorDiskKV "
+                "WHERE key GLOB 'composerData:*' OR key GLOB 'composerConvHeaders:*'"
+            ):
+                kind, cid = key.split(":", 1)
+                obj = _cursor_json(raw)
+                if kind == "composerData" and isinstance(obj, dict):
+                    metadata[cid] = obj
+                if kind == "composerConvHeaders" and isinstance(obj, list):
+                    headers[cid] = obj
+            for key, kind, text, stamp in conn.execute(
+                "SELECT key, json_extract(value, '$.type'), json_extract(value, '$.text'), "
+                "json_extract(value, '$.createdAt') FROM cursorDiskKV "
+                "WHERE key GLOB 'bubbleId:*' AND json_valid(value)"
+            ):
+                if kind not in (1, 2) or not isinstance(text, str) or not text.strip():
+                    continue
+                cid, _, bid = key.removeprefix("bubbleId:").partition(":")
+                if not bid:
+                    continue
+                dt = _to_local_dt(stamp)
+                bubbles.setdefault(cid, {})[bid] = ConversationTurn(
+                    "user" if kind == 1 else "assistant", text.strip(), dt.isoformat() if dt else ""
+                )
+        except sqlite3.OperationalError as exc:
+            if "no such table: cursorDiskKV" not in str(exc):
+                raise
+        finally:
+            conn.close()
+
+    transcripts = {
+        p.stem: p for p in sorted((home / ".cursor" / "projects").glob("*/agent-transcripts/*/*.jsonl"))
+        if p.parent.name == p.stem
+    }
+    records: list[ConversationRecord] = []
+    for cid in sorted(bubbles.keys() | transcripts.keys()):
+        info = metadata.get(cid, {})
+        workspace = ""
+        identifier = info.get("workspaceIdentifier")
+        if isinstance(identifier, dict):
+            uri = identifier.get("uri")
+            if isinstance(uri, dict):
+                workspace = _uri_to_path(str(uri.get("fsPath") or uri.get("external") or ""))
+            wid = identifier.get("id")
+            if not workspace and isinstance(wid, str) and re.fullmatch(r"[0-9a-f]+", wid):
+                try:
+                    local_ws = _cursor_json((user_dir / "workspaceStorage" / wid / "workspace.json").read_text())
+                except OSError:
+                    local_ws = None
+                if isinstance(local_ws, dict):
+                    workspace = _uri_to_path(str(local_ws.get("folder") or local_ws.get("workspace") or ""))
+        if _is_temp_workspace(workspace):
+            continue
+
+        turns: list[ConversationTurn] = []
+        available = bubbles.get(cid, {})
+        order = headers.get(cid) or info.get("fullConversationHeadersOnly") or []
+        if order:
+            for item in order:
+                if not isinstance(item, dict):
+                    continue
+                bid = item.get("bubbleId")
+                turn = available.get(bid) if isinstance(bid, str) else None
+                if turn:
+                    dt = _to_local_dt(item.get("createdAt"))
+                    turns.append(ConversationTurn(turn.role, turn.text, dt.isoformat() if dt else turn.timestamp))
+        else:
+            turns = sorted(available.values(), key=lambda turn: turn.timestamp)
+        last_dt = _to_local_dt(info.get("lastUpdatedAt")) or _to_local_dt(info.get("createdAt"))
+        transcript = transcripts.get(cid)
+        if not turns and transcript:
+            try:
+                with transcript.open(encoding="utf-8", errors="replace") as stream:
+                    for line in stream:
+                        obj = _cursor_json(line)
+                        if not isinstance(obj, dict) or obj.get("role") not in ("user", "assistant"):
+                            continue
+                        message = obj.get("message")
+                        if isinstance(message, dict):
+                            body = _extract_text_blocks(message.get("content"), allow_types=("text",))
+                            if body:
+                                turns.append(ConversationTurn(obj["role"], body))
+                last_dt = last_dt or _to_local_dt(transcript.stat().st_mtime)
+            except OSError:
+                continue
+        if not turns:
+            continue
+        last_turn = max((turn.timestamp for turn in turns), default="")
+        turn_dt = _to_local_dt(last_turn)
+        last_dt = max(filter(None, (last_dt, turn_dt)), default=None)
+        if last_dt is None:
+            continue
+        first_user = next((turn.text for turn in turns if turn.role == "user"), turns[0].text)
+        title = str(info.get("name") or "").strip() or one_line_summary(first_user, 80)
+        records.append(ConversationRecord(
+            agent="cursor", conv_id=cid, title=title, day=last_dt.strftime("%Y-%m-%d"),
+            updated_at=last_dt.isoformat(timespec="seconds"), workspace=workspace, turns=turns,
+        ))
+    return records
+
+
+# ---------------------------------------------------------------------------
 # 4. DSH Desktop / Headless Sessions
 # ---------------------------------------------------------------------------
 
@@ -842,7 +961,7 @@ def _sync_tb_tasks(
     repo: Path,
     *,
     since: str | None,
-    pending_sources: list[tuple[Path, str]],
+    pending_sources: list[tuple[Path, str, str]],
 ) -> tuple[int, dict[str, str], set[str], dict[str, set[str]]]:
     count = 0
     tb_sessions: dict[str, str] = {}
@@ -903,7 +1022,7 @@ def _sync_tb_tasks(
                     lines.extend(["## Error", "", redact_text(str(task["error"]).strip()), ""])
                 atomic_write_text(note_path, "\n".join(lines))
 
-            pending_sources.append((note_path, project_slug(ws)))
+            pending_sources.append((note_path, project_slug(ws), day))
             record_daily_activity(
                 f"task:{task_id}",
                 str(task.get("title") or task_id),
@@ -966,36 +1085,256 @@ def _render_conversation_note(rec: ConversationRecord) -> str:
     elif rec.turns:
         dialogue: list[str] = ["## 对话记录"]
         shown = rec.turns
-        omitted_turns = 0
-        if len(shown) > MAX_TURNS_PER_CONVERSATION:
-            omitted_turns = len(shown) - MAX_TURNS_PER_CONVERSATION
-            shown = shown[:40] + shown[-(MAX_TURNS_PER_CONVERSATION - 40):]
         for idx, turn in enumerate(shown, start=1):
-            if omitted_turns and idx == 41:
-                dialogue.append(f"\n> …[中间省略 {omitted_turns} 条消息]…\n")
             speaker = "👤 User" if turn.role == "user" else f"🤖 {rec.agent}"
             stamp = f" `{turn.timestamp}`" if turn.timestamp else ""
-            dialogue.append(f"### {speaker}{stamp}\n\n{_clip_turn(turn.text)}")
+            body = _clip_turn(turn.text)
+            # A pasted Markdown heading must not escape this conversation's
+            # transcript section and become a top-level note heading.
+            body = re.sub(r"(?m)^(#{1,6})(?=\s)", r"#\1", body)
+            dialogue.append(f"### {speaker}{stamp}\n\n{body}")
         sections.append("\n\n".join(dialogue))
 
     return "\n\n".join(sections) + "\n"
 
 
+_DAILY_TIMELINE_HEADING = "## 会话正文时间线"
+_DAILY_ARCHIVE_LEGACY_HEADING = "## 旧版内嵌正文"
+_DAILY_BLOCK_START_RE = re.compile(r"(?m)^### \d{2}:\d{2} · ")
+_DAILY_LEGACY_PREAMBLE = "按北京时间排列。已清洗系统包装并脱敏。"
+
+
+def _render_timeline_block(
+    moment: datetime,
+    actor: str,
+    role: str,
+    source: str,
+    body: str,
+    *,
+    precision: str = "",
+) -> tuple[str, str]:
+    """Render one timestamped conversation block (heading + source link + quoted body)."""
+    fence = "`" * max(3, 1 + max((len(match[0]) for match in re.finditer(r"`+", body)), default=0))
+    quoted = "\n".join("> " + line for line in body.splitlines())
+    block = (
+        f"### {moment:%H:%M} · {actor} · {role}{precision}\n\n"
+        f"[[{source}|会话出处]]\n\n"
+        f"> {fence}text\n{quoted}\n> {fence}"
+    )
+    return moment.isoformat(), block
+
+
+def _block_signature(block: str) -> str:
+    return "\n".join(line.rstrip() for line in block.strip().splitlines())
+
+
+def _split_timeline_blocks(body: str, day: str) -> tuple[list[tuple[str, str]], str]:
+    """Split a timeline body into (sort_key, block) pairs; return any unparseable prefix as legacy text."""
+    cleaned = body.strip()
+    if not cleaned:
+        return [], ""
+    starts = list(_DAILY_BLOCK_START_RE.finditer(cleaned))
+    if not starts:
+        return [], cleaned
+    prefix = cleaned[: starts[0].start()].strip()
+    if prefix:
+        return [], cleaned
+    blocks: list[tuple[str, str]] = []
+    for index, match in enumerate(starts):
+        end = starts[index + 1].start() if index + 1 < len(starts) else len(cleaned)
+        text = cleaned[match.start():end].strip()
+        if not text:
+            continue
+        clock = match.group()[4:9]
+        blocks.append((f"{day}T{clock}:00", text))
+    return blocks, ""
+
+
+def _parse_legacy_inline(text: str, day: str) -> tuple[list[tuple[str, str]], str]:
+    """Parse old inline daily timeline text into blocks; keep unstructured text verbatim."""
+    body = text.strip()
+    if not body:
+        return [], ""
+    if body.startswith(_DAILY_LEGACY_PREAMBLE):
+        body = body[len(_DAILY_LEGACY_PREAMBLE):].strip()
+    return _split_timeline_blocks(body, day)
+
+
+def _read_daily_archive(path: Path, day: str) -> tuple[list[tuple[str, str]], str]:
+    if not path.is_file():
+        return [], ""
+    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    timeline_idx = next(
+        (idx for idx, line in enumerate(lines) if line.strip() == _DAILY_TIMELINE_HEADING), None
+    )
+    legacy_idx = next(
+        (idx for idx, line in enumerate(lines) if line.strip() == _DAILY_ARCHIVE_LEGACY_HEADING), None
+    )
+    timeline_body = ""
+    if timeline_idx is not None:
+        end = next(
+            (idx for idx in range(timeline_idx + 1, len(lines)) if lines[idx].startswith("## ")),
+            len(lines),
+        )
+        timeline_body = "\n".join(lines[timeline_idx + 1:end])
+    legacy_body = ""
+    if legacy_idx is not None:
+        start = legacy_idx + 1
+        while start < len(lines) and not lines[start].strip():
+            start += 1
+        if start < len(lines) and lines[start].strip().startswith("```") and lines[start].strip().endswith("text"):
+            closing = lines[start].strip()[:-4]
+            close_idx = next(
+                (idx for idx in range(start + 1, len(lines)) if lines[idx].strip() == closing),
+                None,
+            )
+            if close_idx is not None:
+                legacy_body = "\n".join(lines[start + 1:close_idx])
+        else:
+            end = next(
+                (idx for idx in range(legacy_idx + 1, len(lines)) if lines[idx].startswith("## ")),
+                len(lines),
+            )
+            legacy_body = "\n".join(lines[legacy_idx + 1:end])
+    blocks, leftover = _split_timeline_blocks(timeline_body, day)
+    legacy = legacy_body.strip()
+    if leftover:
+        legacy = "\n\n".join(part for part in (legacy, leftover) if part)
+    return blocks, legacy
+
+
+def _merge_timeline_blocks(
+    existing: list[tuple[str, str]], additions: list[tuple[str, str]]
+) -> list[tuple[str, str]]:
+    merged = list(existing)
+    seen = {_block_signature(block) for _, block in existing}
+    for key, block in additions:
+        signature = _block_signature(block)
+        if signature in seen:
+            continue
+        seen.add(signature)
+        merged.append((key, block))
+    merged.sort(key=lambda item: item[0])
+    return merged
+
+
+def _merge_legacy_text(existing: str, candidate: str) -> str:
+    existing = existing.strip()
+    candidate = candidate.strip()
+    if not candidate:
+        return existing
+    if not existing:
+        return candidate
+    if candidate in existing:
+        return existing
+    return f"{existing}\n\n{candidate}"
+
+
+def _render_daily_archive(day: str, blocks: list[tuple[str, str]], legacy: str) -> str:
+    parts = [
+        "---",
+        f'title: "{day} 完整会话时间线"',
+        f'date: "{day}"',
+        "tags:",
+        "  - history/daily",
+        "---",
+        "",
+        f"# {day} 完整会话时间线",
+        "",
+        f"> 关联：[[daily/{day}]] · [[history/INDEX]]",
+        "> 来源：amem 全来源会话归档。按北京时间排列，保留原始顺序，已清洗系统包装并脱敏。",
+    ]
+    if legacy:
+        fence = "`" * max(3, 1 + max((len(match[0]) for match in re.finditer(r"`+", legacy)), default=0))
+        parts.extend(["", _DAILY_ARCHIVE_LEGACY_HEADING, "", f"{fence}text\n{legacy}\n{fence}"])
+    timeline = [_DAILY_TIMELINE_HEADING]
+    if blocks:
+        timeline.extend(["", "\n\n".join(block for _, block in sorted(blocks, key=lambda item: item[0]))])
+    parts.extend(["", "\n".join(timeline)])
+    return "\n".join(parts).rstrip("\n") + "\n"
+
+
+def _daily_inline_body(path: Path) -> str:
+    """Return old inline timeline body, or empty when absent/already replaced by an archive embed."""
+    if not path.is_file():
+        return ""
+    text = path.read_text(encoding="utf-8", errors="replace")
+    lines = text.splitlines()
+    heading_idx = next((idx for idx, line in enumerate(lines) if line.strip() == _DAILY_TIMELINE_HEADING), None)
+    if heading_idx is None:
+        return ""
+    end = next((idx for idx in range(heading_idx + 1, len(lines)) if lines[idx].startswith("## ")), len(lines))
+    body = "\n".join(lines[heading_idx + 1:end]).strip()
+    if not body or "![[history/daily/" in body:
+        return ""
+    return body
+
+
+def _archive_daily_conversations(
+    repo: Path,
+    conversations_by_day: dict[str, list[tuple[str, str]]],
+    days: Iterable[str],
+    *,
+    allow_create: bool,
+) -> int:
+    """Merge conversation timelines into history/daily and replace inline daily sections with an embed.
+
+    Full-source runs may create archives. Partial runs only merge into an existing archive (or
+    rescue an old inline body) so they never shrink a previously complete day.
+    """
+    archived = 0
+    for day in sorted(set(days) | set(conversations_by_day)):
+        daily_path = repo / "daily" / f"{day}.md"
+        archive_path = repo / "history" / "daily" / f"{day}.md"
+        inline = _daily_inline_body(daily_path)
+        if not daily_path.is_file() and not inline:
+            continue
+        if not allow_create and not archive_path.is_file() and not inline:
+            continue
+        existing_blocks, existing_legacy = _read_daily_archive(archive_path, day)
+        additions = list(conversations_by_day.get(day, []))
+        legacy_blocks, legacy_raw = _parse_legacy_inline(inline, day)
+        blocks = _merge_timeline_blocks(existing_blocks, additions + legacy_blocks)
+        legacy = _merge_legacy_text(existing_legacy, legacy_raw)
+        if not blocks and not legacy:
+            continue
+
+        content = _render_daily_archive(day, blocks, legacy)
+        archive_changed = (
+            not archive_path.is_file()
+            or archive_path.read_text(encoding="utf-8", errors="replace") != content
+        )
+        if archive_changed:
+            atomic_write_text(archive_path, content)
+        daily_text = daily_path.read_text(encoding="utf-8", errors="replace") if daily_path.is_file() else ""
+        already_linked = f"![[history/daily/{day}]]" in daily_text
+        if not archive_changed and already_linked and not inline:
+            continue
+        archived += 1
+
+        embed = (
+            f"![[history/daily/{day}]]\n\n"
+            f"> 入口：[[history/daily/{day}|完整会话时间线]]"
+        )
+        replace_daily_section(_DAILY_TIMELINE_HEADING, embed, date=day, memory_repo=repo, at_end=True)
+    return archived
+
+
 def _write_history_index(repo: Path, entries: list[tuple[str, str, str]]) -> Path:
     index_path = repo / "history" / "INDEX.md"
     # A bounded or partial run must retain items outside its source/date scope.
-    pattern = re.compile(r"^- `(\d{4}-\d{2}-\d{2})` · \*\*[^*]+\*\* · \[\[history/([^/]+)/\d{4}-\d{2}-\d{2}-([^\]]+)\]\]")
+    pattern = re.compile(r"^- `(\d{4}-\d{2}-\d{2})` · \*\*([^*]+)\*\* · \[\[history/([^/]+)/\d{4}-\d{2}-\d{2}-([^\]]+)\]\]")
     indexed = {}
     if index_path.is_file():
         for order, line in enumerate(index_path.read_text(encoding="utf-8").splitlines()):
             match = pattern.match(line)
             if match:
-                day, agent, short_id = match.groups()
-                indexed.setdefault((agent, short_id), (f"{day}T00:00:00", f"{999999999-order:09d}", line))
+                day, agent, folder, short_id = match.groups()
+                indexed.setdefault((folder, short_id), (f"{day}T00:00:00", f"{999999999-order:09d}", line))
     for item in entries:
         match = pattern.match(item[2])
         if match:
-            indexed[match[2], match[3]] = item
+            indexed[match[3], match[4]] = item
     entries = list(indexed.values())
     header = (
         "---\n"
@@ -1004,7 +1343,7 @@ def _write_history_index(repo: Path, entries: list[tuple[str, str, str]]) -> Pat
         "  - history/index\n"
         "---\n\n"
         "# AI Conversation History Index\n\n"
-        "- 全量本地 AI 对话历史归档（Antigravity / Codex / Claude Code / DSH），已自动脱敏与去噪，仅作事实检索与回溯。\n\n"
+        "- 本地 AI 对话历史归档（Antigravity / Codex / Claude Code / Cursor / DSH / OpenClaw），已自动脱敏与去噪，仅作事实检索与回溯。\n\n"
         "## Entries\n"
     )
     entries_sorted = sorted(entries, key=lambda item: (item[0], item[1]), reverse=True)
@@ -1020,33 +1359,30 @@ def sync_history(
     home: Path | None = None,
     tb_data_dir: Path | None = None,
     memory_repo: Path | str | None = None,
+    cleanup=None,
 ) -> dict[str, Any]:
     repo = resolve_memory_repo(memory_repo)
     # This lock is distinct from the per-note lock used inside the refresh.
     with _RepoLock(repo / "history"):
-        return _sync_history(sources=sources, since=since, home=home, tb_data_dir=tb_data_dir, memory_repo=repo)
+        return _sync_history(sources=sources, since=since, home=home, tb_data_dir=tb_data_dir,
+                             memory_repo=repo, cleanup=cleanup)
 
 
 _TB_ARTIFACT_EXTS = {".md", ".txt"}
 _TB_ARTIFACT_MAX_BYTES = 256 * 1024
 
 
-def _collect_tb_pipeline_artifacts(tb_data_dir: Path, repo: Path, *, since: str | None = None) -> list[tuple[Path, str]]:
+def _collect_tb_pipeline_artifacts(tb_data_dir: Path, repo: Path, *, since: str | None = None) -> list[tuple[Path, str, str]]:
     """Stage redacted TB pipeline step report artifacts (.md/.txt) under tasks/artifacts/ for amem distill."""
     artifacts_root = tb_data_dir / "artifacts"
     if not artifacts_root.is_dir():
         return []
     pipelines_dir = tb_data_dir / "pipelines"
-    staged: list[tuple[Path, str]] = []
+    staged: list[tuple[Path, str, str]] = []
 
     for pl_dir in sorted(artifacts_root.iterdir()):
         if not pl_dir.is_dir() or not pl_dir.name.startswith("pl-"):
             continue
-        day_m = re.match(r"^pl-(\d{4})(\d{2})(\d{2})-", pl_dir.name)
-        pl_day = f"{day_m.group(1)}-{day_m.group(2)}-{day_m.group(3)}" if day_m else ""
-        if since and pl_day and pl_day < since:
-            continue
-
         proj = ""
         pl_meta = pipelines_dir / f"{pl_dir.name}.json"
         if pl_meta.is_file():
@@ -1064,7 +1400,9 @@ def _collect_tb_pipeline_artifacts(tb_data_dir: Path, repo: Path, *, since: str 
             if art.suffix.lower() not in _TB_ARTIFACT_EXTS:
                 continue
             try:
-                if art.stat().st_size == 0 or art.stat().st_size > _TB_ARTIFACT_MAX_BYTES:
+                metadata = art.stat()
+                day = datetime.fromtimestamp(metadata.st_mtime).date().isoformat()
+                if (since and day < since) or not 0 < metadata.st_size <= _TB_ARTIFACT_MAX_BYTES:
                     continue
                 raw_text = art.read_text(encoding="utf-8", errors="replace").strip()
             except OSError:
@@ -1080,7 +1418,7 @@ def _collect_tb_pipeline_artifacts(tb_data_dir: Path, repo: Path, *, since: str 
             content = f"{header}\n\n{safe_text}\n"
             if not dest.is_file() or dest.read_text(encoding="utf-8", errors="replace") != content:
                 atomic_write_text(dest, content)
-            staged.append((dest, proj))
+            staged.append((dest, proj, day))
     return staged
 
 
@@ -1091,6 +1429,7 @@ def _sync_history(
     home: Path | None = None,
     tb_data_dir: Path | None = None,
     memory_repo: Path | str | None = None,
+    cleanup=None,
 ) -> dict[str, Any]:
     chosen = tuple(dict.fromkeys(str(s).strip().lower() for s in sources if str(s).strip()))
     invalid = [s for s in chosen if s not in ALL_SOURCES]
@@ -1108,7 +1447,7 @@ def _sync_history(
     tb_sessions: dict[str, str] = {}
     daily_days: set[str] = set()
     workspaces_by_day: dict[str, set[str]] = {}
-    pending_sources: list[tuple[Path, str]] = []
+    pending_sources: list[tuple[Path, str, str]] = []
 
     if "tb" in chosen:
         tb_count, tb_sessions, tb_days, tb_ws_by_day = _sync_tb_tasks(resolved_tb, repo, since=since, pending_sources=pending_sources)
@@ -1117,15 +1456,19 @@ def _sync_history(
         for day, ws_set in tb_ws_by_day.items():
             workspaces_by_day.setdefault(day, set()).update(ws_set)
 
-    all_records: list[ConversationRecord] = []
-    if "antigravity" in chosen:
-        all_records.extend(collect_antigravity(resolved_home, task_sessions=tb_sessions))
-    if "codex" in chosen:
-        all_records.extend(collect_codex(resolved_home))
-    if "claude" in chosen:
-        all_records.extend(collect_claude(resolved_home, task_sessions=tb_sessions))
-    if "dsh" in chosen:
-        all_records.extend(collect_dsh(resolved_home, task_sessions=tb_sessions))
+    from amem.openclaw import collect_openclaw
+
+    collectors = {
+        "antigravity": partial(collect_antigravity, resolved_home, task_sessions=tb_sessions),
+        "codex": partial(collect_codex, resolved_home),
+        "claude": partial(collect_claude, resolved_home, task_sessions=tb_sessions),
+        "cursor": partial(collect_cursor, resolved_home),
+        "dsh": partial(collect_dsh, resolved_home, task_sessions=tb_sessions),
+        "openclaw": partial(collect_openclaw, resolved_home),
+    }
+    work = [(f"amem 清洗 {name} 会话", collect) for name, collect in collectors.items() if name in chosen]
+    groups = cleanup(work) if cleanup else [collect() for _, collect in work]
+    all_records = [record for group in groups for record in group]
 
     # Sort chronologically so daily note entries appear in clean time order.
     all_records.sort(key=lambda r: (r.day, r.updated_at, r.conv_id))
@@ -1151,13 +1494,12 @@ def _sync_history(
             source = rel_path.with_suffix("").as_posix()
             role = {"user": "我", "assistant": "AI", "preview": "会话摘要"}.get(turn.role, turn.role)
             precision = "" if turn.timestamp else " · 会话更新时间"
-            # Blockquote the fence and all message lines so pasted Markdown
-            # headings don't become sections in the daily note.
-            fence = "`" * max(3, 1 + max((len(match[0]) for match in re.finditer(r"`+", body)), default=0))
-            quoted = "\n".join("> " + line for line in body.splitlines())
             actor = f"TB/{rec.agent}" if rec.task_id else rec.agent
-            block = f"### {moment:%H:%M} · {actor} · {role}{precision}\n\n[[{source}|会话出处]]\n\n> {fence}text\n{quoted}\n> {fence}"
-            conversations_by_day.setdefault(day, []).append((moment.isoformat(), block))
+            if rec.agent != "openclaw":
+                key, block = _render_timeline_block(
+                    moment, actor, role, source, body, precision=precision
+                )
+                conversations_by_day.setdefault(day, []).append((key, block))
             if turn.role == "assistant":
                 artifacts_by_day.setdefault(day, []).extend(collect_artifacts(body, source))
             if rec.workspace:
@@ -1165,11 +1507,16 @@ def _sync_history(
         if since and rec.day < since:
             continue
         atomic_write_text(full_path, _render_conversation_note(rec))
+        if rec.agent == "openclaw":
+            older = repo / "history" / rec.agent / f"????-??-??-{rec.short_id}.md"
+            for stale in full_path.parent.glob(older.name):
+                if stale != full_path:
+                    stale.unlink()
 
         rel_stem = rel_path.with_suffix("").as_posix()
         proj = project_slug(rec.workspace)
         if rec.turns:
-            pending_sources.append((full_path, proj))
+            pending_sources.append((full_path, proj, rec.day))
         daily_summary = _daily_conversation_summary(rec)
         proj_tag = f" · [[projects/{proj}]]" if proj else ""
         index_line = (
@@ -1200,15 +1547,18 @@ def _sync_history(
 
     daily_days.update(conversations_by_day)
     full_conversation_refresh = set(chosen) >= set(ALL_SOURCES) - {"tb"}
+    archived_daily_days = _archive_daily_conversations(
+        repo,
+        conversations_by_day,
+        daily_days,
+        allow_create=full_conversation_refresh,
+    )
     if full_conversation_refresh:
         for day, rows in sorted(conversations_by_day.items()):
-            body = "按北京时间排列。已清洗系统包装并脱敏。\n\n" + "\n\n".join(
-                text for _, text in sorted(rows, key=lambda row: row[0])
-            )
-            replace_daily_section("## 会话正文时间线", body, date=day, memory_repo=repo, at_end=True)
             replace_daily_section("## 交付物清单", render_artifacts(artifacts_by_day.get(day, [])), date=day, memory_repo=repo)
 
     git_days_updated = 0
+    git_heading = "## 代码改动与提交统计"
     for day in sorted(daily_days):
         ws_list = sorted(workspaces_by_day.get(day, set()))
         if not ws_list:
@@ -1216,7 +1566,21 @@ def _sync_history(
         reports = collect_git_report(ws_list, day)
         rendered = render_git_section(reports)
         if rendered:
-            replace_daily_section("## 代码改动与提交统计", rendered, date=day, memory_repo=repo)
+            daily_path = repo / "daily" / f"{day}.md"
+            if not full_conversation_refresh and daily_path.is_file():
+                daily = daily_path.read_text(encoding="utf-8")
+                section = re.search(rf"(?m)^{git_heading}\n([\s\S]*?)(?=^## |\Z)", daily)
+                if section:
+                    updated = {report["project"] for report in reports}
+                    retained = [
+                        match.group() for match in re.finditer(
+                            r"(?m)^- \*\*\[\[projects/([^\]]+)\]\]\*\*[^\n]*(?:\n  [^\n]*)*",
+                            section.group(1),
+                        ) if match.group(1) not in updated
+                    ]
+                    if retained:
+                        rendered += "\n" + "\n".join(retained)
+            replace_daily_section(git_heading, rendered, date=day, memory_repo=repo)
             git_days_updated += 1
 
     from amem.knowledge import queue_sources
@@ -1240,5 +1604,6 @@ def _sync_history(
         "tb_transcripts": sum(bool(rec.task_id and rec.turns) for rec in all_records if not since or rec.day >= since),
         "days_updated": sorted(daily_days),
         "git_days_updated": git_days_updated,
-        "inline_conversation_days": len(conversations_by_day) if full_conversation_refresh else 0,
+        "daily_archive_days": archived_daily_days,
+        "inline_conversation_days": 0,
     }

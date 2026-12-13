@@ -37,6 +37,17 @@ _TRIVIAL_ACK_RE = re.compile(
     re.IGNORECASE,
 )
 
+_DEFAULT_PROJECT_HINTS: tuple[tuple[str, str], ...] = (
+    ("大疆", "plugin-test-manager"),
+    ("dji", "plugin-test-manager"),
+    ("测试管理", "plugin-test-manager"),
+    ("test_manager", "plugin-test-manager"),
+    ("apps", "apps"),
+    ("runtime", "apps"),
+    ("proxima", "proxima"),
+    ("team", "proxima"),
+)
+
 LarkRunner = Callable[[list[str]], dict[str, Any]]
 
 
@@ -202,6 +213,9 @@ def _infer_project(chat_name: str, chat_id: str, config: dict[str, Any]) -> str 
     for pat, proj in mapping.items():
         if pat and str(pat).lower() in low and str(proj).strip():
             return str(proj).strip()
+    for pat, proj in _DEFAULT_PROJECT_HINTS:
+        if pat in low:
+            return proj
     return None
 
 
@@ -210,6 +224,111 @@ def _is_trivial_text(text: str) -> bool:
     if len(stripped) < 6:
         return True
     return bool(_TRIVIAL_ACK_RE.fullmatch(stripped))
+
+
+_DISCUSSION_SIGNAL_RE = re.compile(
+    r"(?i)(?:需求|缺陷|故障|异常|报错|修复|方案|排期|评审|验收|回归|阻塞|风险|"
+    r"决定|结论|待办|行动项|负责人|接口|字段|权限|配置|上线|发布|合并|部署|"
+    r"流水线|测试|用例|数据库|索引|事务|分支|提交|回滚|复盘|根因|"
+    r"\b(?:PR|MR|BUG|TODO|FIXME|P[0-3]|API|CI|CD)\b|"
+    r"[`'\"]?[A-Za-z0-9_./-]+\.(?:py|ts|tsx|js|go|java|sql|md|ya?ml|json)\b|"
+    r"[!！]\d+\b)"
+)
+_CONTEXT_MAX_AGE = timedelta(hours=2)
+_CONTEXT_MAX_CHARS = 500
+
+
+def is_substantive_discussion(text: str) -> bool:
+    """Recognize technical/requirement content without relying on mentions or URLs."""
+    if _is_trivial_text(text):
+        return False
+    return bool(_DISCUSSION_SIGNAL_RE.search(text))
+
+
+def _message_time(value: Any) -> datetime | None:
+    if not value:
+        return None
+    text = str(value).strip()
+    try:
+        stamp = float(text) / (1000 if text.isdigit() and len(text) > 10 else 1)
+        return datetime.fromtimestamp(stamp).astimezone()
+    except (ValueError, OverflowError, OSError):
+        pass
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        return dt.replace(tzinfo=datetime.now().astimezone().tzinfo) if dt.tzinfo is None else dt
+    except ValueError:
+        return None
+
+
+def select_discussion_turns(turns: list[Any]) -> list[Any]:
+    """Keep full matching turns plus nearby conversational context, not filler.
+
+    OpenClaw stores the same high-signal rule for groups as for Feishu messages.
+    Neighbours provide useful short answers such as a version or reviewer name;
+    standalone acknowledgements and chatter remain excluded.
+    """
+    keep: set[int] = set()
+    times = [_message_time(getattr(turn, "timestamp", "")) for turn in turns]
+    for index, turn in enumerate(turns):
+        if getattr(turn, "role", "") != "user" or not is_substantive_discussion(getattr(turn, "text", "")):
+            continue
+        keep.add(index)
+        pivot = times[index]
+        neighbour = index + 1
+        if not 0 <= neighbour < len(turns):
+            continue
+        # Only an actual human discussion anchors group context. Automated
+        # assistant reports do not qualify just because they mention tests.
+        if getattr(turns[neighbour], "role", "") == "user":
+            continue
+        text = getattr(turns[neighbour], "text", "")
+        if _is_trivial_text(text) or len(text) > _CONTEXT_MAX_CHARS:
+            continue
+        if pivot and times[neighbour] and abs((times[neighbour] - pivot).total_seconds()) > _CONTEXT_MAX_AGE.total_seconds():
+            continue
+        keep.add(neighbour)
+    return [turn for index, turn in enumerate(turns) if index in keep]
+
+
+def _attach_discussion_context(raw_msgs: list[Any], classified: list[dict[str, Any] | None]) -> None:
+    """Classify nearby context once, even when an earlier sync already saw it."""
+    for index, item in enumerate(classified):
+        if not item:
+            continue
+        pivot = _message_time(item["create_time"])
+        for direction in (-1, 1):
+            neighbour = index + direction
+            if not 0 <= neighbour < len(raw_msgs):
+                continue
+            candidate = raw_msgs[neighbour]
+            if not isinstance(candidate, dict) or candidate.get("deleted"):
+                continue
+            content = str(candidate.get("content") or "").strip()
+            if _is_trivial_text(content) or len(content) > _CONTEXT_MAX_CHARS:
+                continue
+            ctime = _message_time(candidate.get("create_time"))
+            if ctime and pivot and abs((ctime - pivot).total_seconds()) > _CONTEXT_MAX_AGE.total_seconds():
+                continue
+            existing = classified[neighbour]
+            if existing is not None:
+                if "context" not in existing["signals"]:
+                    existing["signals"].append("context")
+                continue
+            sender = candidate.get("sender") if isinstance(candidate.get("sender"), dict) else {}
+            safe = redact_text(content)
+            classified[neighbour] = {
+                "message_id": str(candidate.get("message_id") or "").strip(),
+                "create_time": str(candidate.get("create_time") or "").strip(),
+                "msg_type": str(candidate.get("msg_type") or "text"),
+                "sender_id": str(sender.get("id") or "").strip(),
+                "sender_name": str(sender.get("name") or sender.get("id") or "unknown").strip(),
+                "content": safe,
+                "snippet": one_line_summary(safe, 220),
+                "urls": _extract_urls(content),
+                "signals": ["context"],
+                "app_link": str(candidate.get("message_app_link") or "").strip(),
+            }
 
 
 def _extract_urls(text: str) -> list[str]:
@@ -266,6 +385,8 @@ def classify_message(
         signals.append("mention_me")
     if from_me and not trivial:
         signals.append("from_me")
+    if is_substantive_discussion(content):
+        signals.append("discussion")
 
     if not signals:
         return None
@@ -304,7 +425,7 @@ def _write_inbox_items(
         "  - inbox/feishu\n"
         "---\n\n"
         f"# 飞书群高信号线索 ({day})\n\n"
-        "> 自动去噪归档（仅保留文档/PR 链接、@我、我发言的实质内容；不入 Vault Git）。\n"
+        "> 自动去噪归档（文档/PR 链接、需求/代码讨论、决策结论及必要上下文；不入 Vault Git）。\n"
     )
     with _RepoLock(repo):
         text = path.read_text(encoding="utf-8") if path.is_file() else template
@@ -312,12 +433,21 @@ def _write_inbox_items(
             mid = item["message_id"]
             hm = item["hm"]
             badge = "/".join(
-                {"doc_link": "文档链接", "mention_me": "@我", "from_me": "我发言"}.get(s, s)
+                {"doc_link": "文档链接", "mention_me": "@我", "from_me": "我发言", "discussion": "有效讨论", "context": "讨论上下文"}.get(s, s)
                 for s in item["signals"]
             )
             link_part = f" [原消息]({item['app_link']})" if item.get("app_link") else ""
-            bullet = f"- `{hm}` · **{item['sender_name']}** · `{badge}` · {item['snippet']}{link_part} `[msg:{mid}]`"
-            text, _ = _upsert_section_block(text, section, [bullet], (f"[msg:{mid}]",))
+            body = "\n".join("> " + line for line in item["content"].splitlines())
+            bullet = f"- `{hm}` · **{item['sender_name']}** · `{badge}`{link_part} `[msg:{mid}]`\n{body}"
+            # Full messages end at the next message bullet, not at indented
+            # daily-note sub-bullets. Update the complete body in place.
+            pattern = re.compile(
+                rf"(?ms)^- `[^\n]*\[msg:{re.escape(mid)}\][^\n]*\n"
+                rf"(?:>[^\n]*(?:\n|$))*"
+            )
+            text, count = pattern.subn(bullet + "\n", text)
+            if not count:
+                text, _ = _upsert_section_block(text, section, [bullet])
         atomic_write_text(path, text)
     return path
 
@@ -336,6 +466,7 @@ def sync_feishu_chats(
     config_path: Path | None = None,
     runner: LarkRunner = default_lark_runner,
     now: datetime | None = None,
+    cleanup=None,
 ) -> dict[str, Any]:
     """Incrementally sync joined Feishu group chats into amem (docs/INDEX.md, inbox/feishu/, daily/)."""
     ref_now = now or datetime.now().astimezone()
@@ -434,38 +565,65 @@ def sync_feishu_chats(
         if not isinstance(raw_msgs, list):
             raw_msgs = []
 
+        needs_classification = [
+            isinstance(msg, dict) and str(msg.get("message_id") or "").strip() not in seen_ids
+            for msg in raw_msgs
+        ]
+
+        def clean_messages():
+            classified = [
+                classify_message(msg, user_open_id=user_open_id, user_name=user_name)
+                if needed else None
+                for msg, needed in zip(raw_msgs, needs_classification)
+            ]
+            if not links_only:
+                _attach_discussion_context(raw_msgs, classified)
+            return classified
+
+        try:
+            if cleanup and any(needs_classification):
+                classified_messages, = cleanup([("amem 清洗飞书增量消息", clean_messages)])
+            else:
+                classified_messages = clean_messages()
+        except ValueError as exc:
+            errors.append({"chat_id": cid, "chat_name": cname, "error": str(exc)})
+            continue
+
         proj = _infer_project(cname, cid, config)
-        chat_signals: list[dict[str, Any]] = []
         by_day: dict[str, list[dict[str, Any]]] = defaultdict(list)
         latest_time = str(cstate.get("last_create_time") or "")
         new_seen: list[str] = list(cstate.get("seen_ids") or [])
+        new_signal_ids: set[str] = set()
 
-        for msg in raw_msgs:
+        for msg, classified in zip(raw_msgs, classified_messages):
             if not isinstance(msg, dict):
                 continue
             mid = str(msg.get("message_id") or "").strip()
             ctime = str(msg.get("create_time") or "").strip()
             if ctime and ctime > latest_time:
                 latest_time = ctime
-            if mid and mid in seen_ids:
-                continue
             total_messages_scanned += 1
+            is_new = mid not in seen_ids if mid else True
             if mid:
                 seen_ids.add(mid)
-                new_seen.append(mid)
-
-            classified = classify_message(msg, user_open_id=user_open_id, user_name=user_name)
-            if not classified:
+                if is_new:
+                    new_seen.append(mid)
+            if not classified or not is_new:
                 continue
             if links_only and "doc_link" not in classified["signals"]:
                 continue
+            # Context is retained beside its new signal, but is not itself a
+            # new discussion for the daily note or the sync counters.
+            if classified["signals"] == ["context"]:
+                continue
+            if mid:
+                new_signal_ids.add(mid)
 
             day, hm = _parse_msg_time(ctime, tz)
             classified["day"] = day
             classified["hm"] = hm
             classified["chat_id"] = cid
             classified["chat_name"] = cname
-            chat_signals.append(classified)
             by_day[day].append(classified)
             total_signals += 1
 
@@ -501,14 +659,34 @@ def sync_feishu_chats(
                 existing_docs_text += "\n" + url
                 docs_added.append(entry_info)
 
+        # Rewrite relevant older context in place without reporting it as new.
+        for index, item in enumerate(classified_messages):
+            if not item or item.get("message_id") in new_signal_ids:
+                continue
+            mid = str(item.get("message_id") or "")
+            # Only newly discovered discussion context needs an older rewrite.
+            # Already classified signals/docs were persisted on their own run.
+            if not mid or item["signals"] != ["context"]:
+                continue
+            if not any(
+                other and other.get("message_id") in new_signal_ids
+                for other in classified_messages[max(0, index - 1):index + 2]
+            ):
+                continue
+            day, hm = _parse_msg_time(str(item["create_time"]), tz)
+            item.update(day=day, hm=hm, chat_id=cid, chat_name=cname)
+            by_day[day].append(item)
+
         if not links_only and by_day:
             for day, items in sorted(by_day.items()):
                 if not dry_run:
                     p = _write_inbox_items(repo, day, cname, cid, items)
                     inbox_files.add(str(p))
-                    mentions_cnt = sum(1 for i in items if "mention_me" in i["signals"])
-                    me_cnt = sum(1 for i in items if "from_me" in i["signals"])
-                    links_cnt = sum(len(i["urls"]) for i in items)
+                    fresh = [i for i in items if i["message_id"] in new_signal_ids]
+                    mentions_cnt = sum(1 for i in fresh if "mention_me" in i["signals"])
+                    me_cnt = sum(1 for i in fresh if "from_me" in i["signals"])
+                    links_cnt = sum(len(i["urls"]) for i in fresh)
+                    discussion_cnt = sum(1 for i in fresh if "discussion" in i["signals"])
                     parts = []
                     if mentions_cnt:
                         parts.append(f"@我 {mentions_cnt} 条")
@@ -516,27 +694,33 @@ def sync_feishu_chats(
                         parts.append(f"我发言 {me_cnt} 条")
                     if links_cnt:
                         parts.append(f"文档/PR 链接 {links_cnt} 个")
+                    if discussion_cnt:
+                        parts.append(f"有效讨论 {discussion_cnt} 条")
                     headline = f"飞书群「{cname}」高信号动态（{'、'.join(parts)}）"
-                    details = [f"{i['hm']} {i['sender_name']}：{one_line_summary(i['snippet'], 140)}" for i in items[-3:]]
-                    record_daily_activity(
-                        f"feishu:{cid}:{day}",
-                        headline,
-                        agent="feishu",
-                        project=proj,
-                        link=f"[[inbox/feishu/{day}]]",
-                        details=details,
-                        date=day,
-                        at_time=items[-1]["hm"],
-                        section="## 飞书群动态与线索",
-                        memory_repo=repo,
-                    )
+                    details = [f"{i['hm']} {i['sender_name']}：{one_line_summary(i['snippet'], 140)}" for i in fresh[-3:]]
+                    if fresh:
+                        record_daily_activity(
+                            f"feishu:{cid}:{day}",
+                            headline,
+                            agent="feishu",
+                            project=proj,
+                            link=f"[[inbox/feishu/{day}]]",
+                            details=details,
+                            date=day,
+                            at_time=fresh[-1]["hm"],
+                            section="## 飞书群动态与线索",
+                            memory_repo=repo,
+                        )
+                fresh = [i for i in items if i["message_id"] in new_signal_ids]
+                if not fresh:
+                    continue
                 daily_updates.append({
                     "day": day,
                     "chat_id": cid,
                     "chat_name": cname,
                     "project": proj,
-                    "count": len(items),
-                    "samples": [f"{i['hm']} {i['sender_name']}: {one_line_summary(i['snippet'], 90)}" for i in items[-3:]],
+                    "count": len([i for i in items if i["message_id"] in new_signal_ids]),
+                    "samples": [f"{i['hm']} {i['sender_name']}: {one_line_summary(i['snippet'], 90)}" for i in items if i["message_id"] in new_signal_ids][-3:],
                 })
 
         if latest_time or not cstate.get("last_create_time"):
@@ -551,10 +735,10 @@ def sync_feishu_chats(
             "name": cname,
             "project": proj,
             "messages_fetched": len(raw_msgs),
-            "signals": len(chat_signals),
-            "doc_links": sum(len(i["urls"]) for i in chat_signals),
-            "mentions": sum(1 for i in chat_signals if "mention_me" in i["signals"]),
-            "from_me": sum(1 for i in chat_signals if "from_me" in i["signals"]),
+            "signals": len(new_signal_ids),
+            "doc_links": sum(len(i["urls"]) for i in classified_messages if i and i["message_id"] in new_signal_ids),
+            "mentions": sum(1 for i in classified_messages if i and i["message_id"] in new_signal_ids and "mention_me" in i["signals"]),
+            "from_me": sum(1 for i in classified_messages if i and i["message_id"] in new_signal_ids and "from_me" in i["signals"]),
         })
 
     if not dry_run:

@@ -12,9 +12,9 @@ from amem.redact import redact_text
 from amem.store import (
     DAILY_READING,
     _RepoLock,
-    _ensure_clean_git_repo,
+    _commit_target_paths,
+    _ensure_commit_targets_clean,
     _ensure_memory_index_link,
-    _git_output,
     _slugify,
     _upsert_section_block,
     atomic_write_text,
@@ -142,8 +142,6 @@ def register_doc(
 
     repo = resolve_memory_repo(memory_repo)
     memory_file = repo / "MEMORY.md"
-    if commit:
-        _ensure_clean_git_repo(repo)
 
     clean_title = one_line_summary(redact_text(str(title or "").strip()), 100)
     if not clean_title:
@@ -169,6 +167,7 @@ def register_doc(
         alias_list = []
 
     ref_note_path: Path | None = None
+    ref_note_text: str | None = None
     ref_link_part = ""
     if body and body.strip():
         ref_slug = _slugify(key or clean_title, 48)
@@ -196,7 +195,7 @@ def register_doc(
         header_bits = [f"来源：{norm_loc}", f"角色：`{norm_role}`", f"更新：{today}", "[[docs/INDEX]]"]
         if proj:
             header_bits.append(f"[[projects/{proj}]]")
-        note_text = "\n".join([
+        ref_note_text = "\n".join([
             *fm_lines,
             "",
             f"# {clean_title}",
@@ -206,7 +205,6 @@ def register_doc(
             redact_text(body.strip()),
             "",
         ])
-        atomic_write_text(ref_note_path, note_text)
         rel_stem = ref_note_path.relative_to(repo).with_suffix("").as_posix()
         ref_link_part = f" · 要点：[[{rel_stem}]]"
 
@@ -237,32 +235,43 @@ def register_doc(
 
     idx_path = docs_index_path(repo)
     match_tokens = tuple(t for t in (stable_key, norm_loc) if t)
+    commit_sha: str | None = None
     with _RepoLock(repo):
-        existing = idx_path.read_text(encoding="utf-8") if idx_path.is_file() else _default_docs_template()
+        idx_exists = idx_path.is_file()
+        existing = idx_path.read_text(encoding="utf-8") if idx_exists else _default_docs_template()
         updated_text, replaced = _upsert_section_block(existing, section, [entry], match_tokens)
-        atomic_write_text(idx_path, updated_text)
+        index_changed = (not idx_exists) or updated_text != existing
+        memory_index_needed = memory_file.is_file() and "[[docs/INDEX]]" not in memory_file.read_text(encoding="utf-8")
+
+        if commit:
+            targets: list[Path] = []
+            if index_changed:
+                targets.append(idx_path)
+            if ref_note_text is not None and ref_note_path is not None:
+                targets.append(ref_note_path)
+            if memory_index_needed:
+                targets.append(memory_file)
+            _ensure_commit_targets_clean(repo, targets)
+
+        if ref_note_text is not None and ref_note_path is not None:
+            atomic_write_text(ref_note_path, ref_note_text)
+        if index_changed:
+            atomic_write_text(idx_path, updated_text)
         index_updated = (
             _ensure_memory_index_link(memory_file, "docs/INDEX", "跨项目文档与需求参考总索引（飞书表格/文档/PRD要点/本地方案/PR）。")
             if memory_file.is_file()
             else False
         )
 
-    commit_sha: str | None = None
-    if commit:
-        staged = [str(idx_path.relative_to(repo))]
-        if ref_note_path is not None:
-            staged.append(str(ref_note_path.relative_to(repo)))
-        if index_updated:
-            staged.append("MEMORY.md")
-        add_res = _git_output(repo, "add", "--", *staged)
-        if add_res.returncode != 0:
-            raise ValueError(f"git add 失败: {add_res.stderr.strip()}")
-        commit_res = _git_output(repo, "commit", "-m", f"docs({proj or 'index'}): index {clean_title}")
-        if commit_res.returncode != 0:
-            raise ValueError(f"git commit 失败: {commit_res.stderr.strip() or commit_res.stdout.strip()}")
-        sha_res = _git_output(repo, "rev-parse", "--short", "HEAD")
-        if sha_res.returncode == 0:
-            commit_sha = sha_res.stdout.strip()
+        if commit:
+            committed_paths: list[Path] = []
+            if index_changed:
+                committed_paths.append(idx_path)
+            if ref_note_text is not None and ref_note_path is not None:
+                committed_paths.append(ref_note_path)
+            if index_updated:
+                committed_paths.append(memory_file)
+            commit_sha = _commit_target_paths(repo, committed_paths, f"docs({proj or 'index'}): index {clean_title}")
 
     daily_path = None
     if norm_role in {"prd", "ref"} and agent != "sync":

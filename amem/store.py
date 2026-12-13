@@ -303,6 +303,84 @@ def _ensure_clean_git_repo(repo: Path, *, allow_dirty_prefixes: tuple[str, ...] 
         )
 
 
+def _git_relative_path(repo: Path, path: Path | str) -> str:
+    candidate = Path(path)
+    if not candidate.is_absolute():
+        candidate = repo / candidate
+    try:
+        rel = candidate.resolve().relative_to(repo.resolve())
+    except ValueError as exc:
+        raise ValueError(f"提交目标不在 {repo} 内: {path}") from exc
+    return rel.as_posix()
+
+
+def _require_git_repo_root(repo: Path) -> None:
+    top = _git_output(repo, "rev-parse", "--show-toplevel")
+    if top.returncode != 0 or not top.stdout.strip() or Path(top.stdout.strip()).resolve() != repo.resolve():
+        raise ValueError(f"{repo} 不是独立的 Git 记忆仓库根目录，无法执行 --commit")
+
+
+def _ensure_commit_targets_clean(repo: Path, targets: list[Path | str] | tuple[Path | str, ...]) -> list[str]:
+    """Refuse to overwrite any target that already has uncommitted Git content.
+
+    Unrelated staged/unstaged/untracked files are deliberately ignored: only paths this
+    invocation will actually write are checked. Callers must run this before any write.
+    """
+    _require_git_repo_root(repo)
+    rels = list(dict.fromkeys(_git_relative_path(repo, target) for target in targets))
+    dirty: list[str] = []
+    for rel in rels:
+        status = _git_output(repo, "status", "--porcelain=v1", "--untracked-files=all", "--", rel)
+        if status.returncode != 0:
+            raise ValueError(f"无法检查 {repo} 的 Git 状态: {status.stderr.strip()}")
+        if status.stdout.strip():
+            dirty.append(rel)
+    if dirty:
+        raise ValueError(
+            "以下目标文件已有未提交改动，拒绝覆盖：\n" + "\n".join(f"- {rel}" for rel in dirty)
+        )
+    return rels
+
+
+def _restore_target_index(repo: Path, rels: list[str]) -> None:
+    """Best-effort removal of our staging, leaving pre-existing index entries untouched."""
+    if not rels:
+        return
+    head = _git_output(repo, "rev-parse", "--verify", "HEAD")
+    if head.returncode == 0:
+        _git_output(repo, "reset", "-q", "HEAD", "--", *rels)
+    else:
+        _git_output(repo, "rm", "--cached", "-q", "--ignore-unmatch", "--", *rels)
+
+
+def _commit_target_paths(repo: Path, targets: list[Path | str] | tuple[Path | str, ...], message: str) -> str | None:
+    """Commit only ``targets``, preserving all unrelated index/working-tree state.
+
+    A partial ``git commit -- <paths>`` is used so pre-existing staged files never
+    enter the commit. If there is nothing committable for the targets, no index
+    operation is performed and ``None`` is returned.
+    """
+    rels = list(dict.fromkeys(_git_relative_path(repo, target) for target in targets))
+    if not rels:
+        return None
+    status = _git_output(repo, "status", "--porcelain=v1", "--untracked-files=all", "--", *rels)
+    if status.returncode != 0:
+        raise ValueError(f"无法检查 {repo} 的 Git 状态: {status.stderr.strip()}")
+    if not status.stdout.strip():
+        return None
+
+    add_res = _git_output(repo, "add", "--", *rels)
+    if add_res.returncode != 0:
+        _restore_target_index(repo, rels)
+        raise ValueError(f"git add 失败: {add_res.stderr.strip()}")
+    commit_res = _git_output(repo, "commit", "-m", message, "--", *rels)
+    if commit_res.returncode != 0:
+        _restore_target_index(repo, rels)
+        raise ValueError(f"git commit 失败: {commit_res.stderr.strip() or commit_res.stdout.strip()}")
+    sha_res = _git_output(repo, "rev-parse", "--short", "HEAD")
+    return sha_res.stdout.strip() if sha_res.returncode == 0 else None
+
+
 def _ensure_memory_index_link(memory_file: Path, topic_rel: str, label: str) -> bool:
     link_token = f"[[{topic_rel}]]"
     existing = memory_file.read_text(encoding="utf-8")
@@ -464,8 +542,6 @@ def remember_fact(
     memory_file = repo / "MEMORY.md"
     if not memory_file.is_file():
         raise FileNotFoundError(f"未找到 Agent Memory Repo（缺少 {memory_file}）")
-    if commit:
-        _ensure_clean_git_repo(repo)
 
     clean_title = one_line_summary(redact_text(str(title or "").strip()), 80)
     clean_summary = one_line_summary(redact_text(str(summary or "").strip()), 240)
@@ -484,6 +560,7 @@ def remember_fact(
     clean_agent = str(agent or "antigravity").strip()
 
     session_note_path: Path | None = None
+    session_note_text: str | None = None
     resolved_source = redact_text(source.strip()) if (source and source.strip()) else ""
     if body and body.strip():
         slug = _slugify(key or clean_title, 48)
@@ -507,13 +584,14 @@ def remember_fact(
             redact_text(body.strip()),
             "",
         ]
-        atomic_write_text(session_note_path, "\n".join(note_lines))
+        session_note_text = "\n".join(note_lines)
         rel_stem = session_note_path.relative_to(repo).with_suffix("").as_posix()
         resolved_source = f"[[{rel_stem}]]" + (f" ({resolved_source})" if resolved_source else "")
 
     scope_text = one_line_summary(
         redact_text(scope.strip() if scope else (f"本地 {proj}" if proj else "全局")), 80
     )
+    stable_key = f"key:{_slugify(key, 40)}" if (key and key.strip()) else ""
     meta_parts: list[str] = []
     if resolved_source:
         meta_parts.append(f"source: {resolved_source}")
@@ -521,6 +599,8 @@ def remember_fact(
     meta_parts.append(f"verified: {today}")
     meta_parts.append(f"added: {today}")
     meta_parts.append(f"scope: {scope_text}")
+    if stable_key:
+        meta_parts.append(stable_key)
     entry = f"- **{clean_title}**：{clean_summary} [{'; '.join(meta_parts)}]"
 
     section_heading = ""
@@ -531,53 +611,56 @@ def remember_fact(
 
     updated_existing = False
     title_marker = f"- **{clean_title}**："
-    if topic_path.is_file():
-        existing_text = topic_path.read_text(encoding="utf-8")
-        if section_heading:
-            updated_text, updated_existing = _upsert_section_block(
-                existing_text,
-                section_heading,
-                [entry],
-                (title_marker,),
-            )
-            atomic_write_text(topic_path, updated_text)
-        else:
-            lines = existing_text.splitlines()
-            for idx, line in enumerate(lines):
-                if line.startswith(title_marker):
-                    lines[idx] = entry
-                    updated_existing = True
-                    break
-            if not updated_existing:
-                lines.append(entry)
-            atomic_write_text(topic_path, "\n".join(lines).rstrip("\n") + "\n")
-    else:
-        name = PurePosixPath(topic_rel).name
-        heading = name.upper() if len(name) <= 4 else name
-        if section_heading:
-            atomic_write_text(topic_path, f"# {heading}\n\n{section_heading}\n\n{entry}\n")
-        else:
-            atomic_write_text(topic_path, f"# {heading}\n\n{entry}\n")
-
-    index_updated = _ensure_memory_index_link(memory_file, topic_rel, f"{PurePosixPath(topic_rel).name} 记忆")
-
     commit_sha: str | None = None
-    if commit:
-        staged = [str(topic_path.relative_to(repo))]
-        if index_updated:
-            staged.append("MEMORY.md")
-        if session_note_path is not None:
-            staged.append(str(session_note_path.relative_to(repo)))
-        add_res = _git_output(repo, "add", "--", *staged)
-        if add_res.returncode != 0:
-            raise ValueError(f"git add 失败: {add_res.stderr.strip()}")
-        commit_scope = proj or PurePosixPath(topic_rel).name
-        commit_res = _git_output(repo, "commit", "-m", f"docs({commit_scope}): {clean_title}")
-        if commit_res.returncode != 0:
-            raise ValueError(f"git commit 失败: {commit_res.stderr.strip() or commit_res.stdout.strip()}")
-        sha_res = _git_output(repo, "rev-parse", "--short", "HEAD")
-        if sha_res.returncode == 0:
-            commit_sha = sha_res.stdout.strip()
+    with _RepoLock(repo):
+        if commit:
+            targets: list[Path] = [topic_path]
+            if session_note_text is not None and session_note_path is not None:
+                targets.append(session_note_path)
+            if f"[[{topic_rel}]]" not in memory_file.read_text(encoding="utf-8"):
+                targets.append(memory_file)
+            _ensure_commit_targets_clean(repo, targets)
+
+        if session_note_text is not None and session_note_path is not None:
+            atomic_write_text(session_note_path, session_note_text)
+        if topic_path.is_file():
+            existing_text = topic_path.read_text(encoding="utf-8")
+            if section_heading:
+                updated_text, updated_existing = _upsert_section_block(
+                    existing_text,
+                    section_heading,
+                    [entry],
+                    (title_marker, stable_key) if stable_key else (title_marker,),
+                )
+                atomic_write_text(topic_path, updated_text)
+            else:
+                lines = existing_text.splitlines()
+                for idx, line in enumerate(lines):
+                    if line.startswith(title_marker) or (stable_key and stable_key in line):
+                        lines[idx] = entry
+                        updated_existing = True
+                        break
+                if not updated_existing:
+                    lines.append(entry)
+                atomic_write_text(topic_path, "\n".join(lines).rstrip("\n") + "\n")
+        else:
+            name = PurePosixPath(topic_rel).name
+            heading = name.upper() if len(name) <= 4 else name
+            if section_heading:
+                atomic_write_text(topic_path, f"# {heading}\n\n{section_heading}\n\n{entry}\n")
+            else:
+                atomic_write_text(topic_path, f"# {heading}\n\n{entry}\n")
+
+        index_updated = _ensure_memory_index_link(memory_file, topic_rel, f"{PurePosixPath(topic_rel).name} 记忆")
+
+        if commit:
+            committed_paths: list[Path] = [topic_path]
+            if index_updated:
+                committed_paths.append(memory_file)
+            if session_note_path is not None:
+                committed_paths.append(session_note_path)
+            commit_scope = proj or PurePosixPath(topic_rel).name
+            commit_sha = _commit_target_paths(repo, committed_paths, f"docs({commit_scope}): {clean_title}")
 
     daily_path = None
     if topic_rel == "learnings":
@@ -653,6 +736,130 @@ def promote_note(
     )
 
 
+# Chinese questions rarely contain spaces, so exact substring matching misses them.
+# These are generic question/function words only: never business names or aliases.
+_QUERY_FILLERS = (
+    "我之前", "我们之前", "我上次", "我们上次", "以前", "之前", "上次", "当时", "后来",
+    "最近", "现在", "目前", "请问", "请帮我", "帮我", "帮忙", "麻烦", "我想", "想知道",
+    "告诉我", "想问", "问一下", "是怎么", "怎么", "怎样", "如何", "为什么", "是什么",
+    "什么", "哪些", "哪个", "有没有", "是否", "能否", "可以", "做过", "干过", "弄过",
+    "处理过", "处理", "解决", "查看", "看过", "记得", "相关", "关于", "有关", "方面",
+    "内容", "情况", "信息", "东西", "事情", "工作", "项目", "文档", "记录",
+)
+_QUERY_STOP_CHARS = frozenset(
+    "的了吗呢吧啊呀哦嘛么什是我你他她它们这那哪请帮想怎如何啥与和及或在有会就都也还很太着过把被给对从到中上里个些之其"
+)
+_QUERY_WEAK_TERMS = frozenset({
+    "处理", "解决", "问题", "使用", "进行", "需要", "相关", "内容", "情况", "工作",
+    "项目", "文档", "记录", "信息", "功能", "方法", "方式", "时候", "东西", "事情",
+    "操作", "查看", "检查", "做过", "看过",
+})
+_KIND_BOOST = {"memory": 0.18, "history": 0.16, "task": 0.09, "session": 0.06, "daily": 0.04}
+_KIND_ORDER = {"memory": 0, "history": 1, "task": 2, "session": 3, "daily": 4}
+
+
+def _query_lexical_terms(query: str) -> list[str]:
+    """Extract content-bearing Chinese/ASCII terms from a natural-language question."""
+    text = str(query or "").casefold()
+    if not text.strip():
+        return []
+    text = re.sub(r"[\s?？!！。，,、；;：:（）()\[\]【】{}<>《》\"'“”‘’…·/\\|]+", " ", text)
+    for filler in sorted(_QUERY_FILLERS, key=len, reverse=True):
+        if filler in text:
+            text = text.replace(filler, " ")
+    # Replace grammatical particles rather than deleting them, so "A的B" stays two concepts.
+    text = "".join(" " if ch in _QUERY_STOP_CHARS else ch for ch in text)
+    terms: list[str] = []
+    for chunk in re.findall(r"[a-z0-9][a-z0-9_.+\-]*|[\u4e00-\u9fff]+", text):
+        chunk = chunk.strip("._-+")
+        if len(chunk) >= 2 and chunk not in _QUERY_WEAK_TERMS:
+            terms.append(chunk)
+    return list(dict.fromkeys(terms))
+
+
+def _longest_common_substring(term: str, haystack: str) -> int:
+    """Return the longest (>=3 chars) shared substring, capped for predictable cost."""
+    for size in range(min(len(term), 24), 2, -1):
+        for start in range(len(term) - size + 1):
+            if term[start:start + size] in haystack:
+                return size
+    return 0
+
+
+def _lexical_match_score(haystack: str, terms: list[str]) -> float:
+    """Fraction of question concepts found in a candidate, with partial-phrase tolerance."""
+    if not terms:
+        return 0.0
+    low = haystack.casefold()
+    total = 0
+    covered = 0
+    longest = 0
+    for term in terms:
+        total += len(term)
+        if term in low:
+            covered += len(term)
+            longest = max(longest, len(term))
+            continue
+        size = _longest_common_substring(term, low)
+        if size:
+            covered += size
+            longest = max(longest, size)
+    if not total or longest < 3:
+        return 0.0
+    coverage = covered / total
+    # Require most of the question's content, otherwise one shared generic phrase
+    # (e.g. "处理"/"问题") would surface unrelated notes.
+    return coverage if coverage >= 0.6 else 0.0
+
+
+def _rank_search_results(results: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
+    """Rank by lexical relevance + source value, keeping docs from flooding knowledge/history."""
+    ranked = sorted(
+        results,
+        key=lambda item: (
+            -item["_rank_score"],
+            _KIND_ORDER.get(item["kind"], 9) if not item["kind"].startswith("doc:") else 9,
+            item["_order"],
+        ),
+    )
+    if limit <= 0:
+        return []
+    if len(ranked) <= limit:
+        return ranked
+
+    # Reserve room for strong project knowledge / historical evidence when sibling
+    # documents merely repeat the same word. Weak matches never displace documents.
+    doc_total = sum(1 for item in ranked if item["kind"].startswith("doc:"))
+    doc_limit = limit
+    if doc_total and limit >= 3:
+        best_score = ranked[0]["_rank_score"]
+        reserved = []
+        for kind in ("memory", "history"):
+            best = next((item for item in ranked if item["kind"] == kind), None)
+            if best is not None and best["_rank_score"] >= best_score * 0.75:
+                reserved.append(kind)
+        if reserved:
+            doc_limit = max(1, limit - len(reserved))
+
+    selected: list[dict[str, Any]] = []
+    skipped_docs: list[dict[str, Any]] = []
+    docs_seen = 0
+    for item in ranked:
+        if len(selected) >= limit:
+            break
+        if item["kind"].startswith("doc:"):
+            if docs_seen >= doc_limit:
+                skipped_docs.append(item)
+                continue
+            docs_seen += 1
+        selected.append(item)
+    for item in skipped_docs:
+        if len(selected) >= limit:
+            break
+        selected.append(item)
+    return selected
+
+
 def search_memory(
     *,
     query: str = "",
@@ -665,9 +872,13 @@ def search_memory(
     if norm_scope not in {"all", "docs", "memory", "daily", "sessions", "history", "tasks"}:
         raise ValueError("scope 必须是 all、docs、memory、daily、sessions、history 或 tasks")
     repo = resolve_memory_repo(memory_repo)
-    terms = [part.lower() for part in str(query or "").split() if part]
+    raw_query = str(query or "").strip()
+    terms = [part.lower() for part in raw_query.split() if part]
+    fallback_terms = _query_lexical_terms(raw_query)
     ws_filter = str(workspace or "").strip().lower()
     ws_slug = project_slug(workspace).lower() if workspace else ""
+    limit = max(0, int(limit))
+    source_limit = max(limit, 12)
     results: list[dict[str, Any]] = []
 
     def matches_ws(text_lower: str) -> bool:
@@ -675,142 +886,211 @@ def search_memory(
             return True
         return ws_filter in text_lower or (bool(ws_slug) and ws_slug in text_lower)
 
-    if norm_scope in {"all", "docs"} and len(results) < limit:
-        from amem.docs_index import search_docs
+    def add(kind: str, source: str, entry: str, path: str, score: float,
+            extra: dict[str, Any] | None = None) -> None:
+        item: dict[str, Any] = {"kind": kind, "source": source, "entry": entry, "path": path}
+        if extra:
+            item.update(extra)
+        item["_score"] = score
+        item["_rank_score"] = score + (_KIND_BOOST.get(kind, 0.0) if raw_query else 0.0)
+        item["_order"] = len(results)
+        results.append(item)
 
-        doc_hits = search_docs(
-            query=query,
-            project=ws_slug or ws_filter,
-            limit=limit - len(results),
-            memory_repo=repo,
-        )
-        for item in doc_hits["entries"]:
-            hit: dict[str, Any] = {
-                "kind": f"doc:{item['kind']}",
-                "role": item.get("role", "output"),
-                "source": "docs/INDEX.md",
-                "entry": item["entry"],
-                "path": item["path"],
-            }
-            if item.get("note_path"):
-                hit["note_path"] = item["note_path"]
-            results.append(hit)
+    def collect(exact: bool) -> None:
+        doc_query = raw_query if exact else " ".join(fallback_terms)
+        fallback = (not exact) and bool(fallback_terms)
+        if norm_scope in {"all", "docs"} and doc_query and (exact or fallback):
+            from amem.docs_index import search_docs
 
-    if norm_scope in {"all", "memory"} and repo.is_dir():
-        curated_files: list[Path] = []
-        if (repo / "MEMORY.md").is_file():
-            curated_files.append(repo / "MEMORY.md")
-        if (repo / "projects").is_dir():
-            curated_files.extend(sorted((repo / "projects").rglob("*.md")))
-        for md in sorted(repo.glob("*.md")):
-            if md.name not in {"MEMORY.md", "AGENTS.md"} and md not in curated_files:
-                curated_files.append(md)
-        for md in curated_files:
-            if len(results) >= limit:
-                break
-            rel = md.relative_to(repo).as_posix()
-            for line in md.read_text(encoding="utf-8", errors="replace").splitlines():
+            doc_hits = search_docs(
+                query=doc_query,
+                project=ws_slug or ws_filter,
+                limit=source_limit,
+                memory_repo=repo,
+            )
+            for item in doc_hits["entries"]:
+                haystack = item["entry"]
+                note_path = item.get("note_path")
+                if fallback and note_path and Path(note_path).is_file():
+                    haystack += "\n" + Path(note_path).read_text(encoding="utf-8", errors="replace")
+                score = 1.0 if exact else _lexical_match_score(haystack, fallback_terms)
+                if score <= 0:
+                    continue
+                extra: dict[str, Any] = {"role": item.get("role", "output")}
+                if note_path:
+                    extra["note_path"] = note_path
+                add(f"doc:{item['kind']}", "docs/INDEX.md", item["entry"], item["path"], score, extra)
+
+        if norm_scope in {"all", "memory"} and repo.is_dir():
+            curated_files: list[Path] = []
+            if (repo / "MEMORY.md").is_file():
+                curated_files.append(repo / "MEMORY.md")
+            if (repo / "projects").is_dir():
+                curated_files.extend(sorted((repo / "projects").rglob("*.md")))
+            for md in sorted(repo.glob("*.md")):
+                if md.name not in {"MEMORY.md", "AGENTS.md"} and md not in curated_files:
+                    curated_files.append(md)
+            memory_count = 0
+            for md in curated_files:
+                if memory_count >= source_limit:
+                    break
+                rel = md.relative_to(repo).as_posix()
+                for line in md.read_text(encoding="utf-8", errors="replace").splitlines():
+                    stripped = line.strip()
+                    if not stripped.startswith("- "):
+                        continue
+                    lower = (rel + " " + stripped).lower()
+                    if not matches_ws(lower):
+                        continue
+                    if exact:
+                        if terms and not all(term in lower for term in terms):
+                            continue
+                        score = 1.0
+                    else:
+                        score = _lexical_match_score(rel + "\n" + stripped, fallback_terms)
+                        if score <= 0:
+                            continue
+                    add("memory", rel, stripped, str(md), score)
+                    memory_count += 1
+                    if memory_count >= source_limit:
+                        break
+
+        if norm_scope in {"all", "daily"} and (repo / "daily").is_dir():
+            daily_count = 0
+            for md in sorted((repo / "daily").glob("*.md"), reverse=True):
+                if daily_count >= source_limit:
+                    break
+                rel = md.relative_to(repo).as_posix()
+                for line in md.read_text(encoding="utf-8", errors="replace").splitlines():
+                    stripped = line.strip()
+                    if not stripped.startswith("- "):
+                        continue
+                    lower = (rel + " " + stripped).lower()
+                    if not matches_ws(lower):
+                        continue
+                    if exact:
+                        if terms and not all(term in lower for term in terms):
+                            continue
+                        score = 1.0
+                    else:
+                        score = _lexical_match_score(rel + "\n" + stripped, fallback_terms)
+                        if score <= 0:
+                            continue
+                    add("daily", rel, stripped, str(md), score)
+                    daily_count += 1
+                    if daily_count >= source_limit:
+                        break
+
+        if norm_scope in {"all", "sessions"} and (repo / "sessions").is_dir():
+            session_count = 0
+            for md in sorted((repo / "sessions").glob("*.md"), reverse=True):
+                if session_count >= source_limit:
+                    break
+                rel = md.relative_to(repo).as_posix()
+                text = md.read_text(encoding="utf-8", errors="replace")
+                lower = (rel + "\n" + text).lower()
+                if not matches_ws(lower):
+                    continue
+                if exact:
+                    if terms and not all(term in lower for term in terms):
+                        continue
+                    score = 1.0
+                else:
+                    score = _lexical_match_score(lower, fallback_terms)
+                    if score <= 0:
+                        continue
+                first_h1 = next((ln.lstrip("# ").strip() for ln in text.splitlines() if ln.startswith("# ")), md.stem)
+                add("session", rel, first_h1, str(md), score)
+                session_count += 1
+
+        if norm_scope in {"all", "history"} and (repo / "history" / "INDEX.md").is_file():
+            hist_idx = repo / "history" / "INDEX.md"
+            history_count = 0
+            for line in hist_idx.read_text(encoding="utf-8", errors="replace").splitlines():
+                if history_count >= source_limit:
+                    break
                 stripped = line.strip()
                 if not stripped.startswith("- "):
                     continue
-                lower = (rel + " " + stripped).lower()
+                lower = stripped.lower()
                 if not matches_ws(lower):
                     continue
-                if terms and not all(term in lower for term in terms):
-                    continue
-                results.append({"kind": "memory", "source": rel, "entry": stripped, "path": str(md)})
-                if len(results) >= limit:
-                    break
+                match = re.search(r"\[\[(history/[^\]]+)\]\]", stripped)
+                note_path = (repo / f"{match.group(1)}.md") if match else None
+                body = note_path.read_text(encoding="utf-8", errors="replace") if (note_path and note_path.is_file()) else ""
+                haystack = stripped + ("\n" + body if body else "")
+                if exact:
+                    if terms and not all(term in haystack.lower() for term in terms):
+                        continue
+                    score = 1.0
+                else:
+                    score = _lexical_match_score(haystack, fallback_terms)
+                    if score <= 0:
+                        continue
+                add(
+                    "history",
+                    match.group(1) if match else "history/INDEX.md",
+                    stripped,
+                    str(note_path) if note_path and note_path.is_file() else str(hist_idx),
+                    score,
+                )
+                history_count += 1
 
-    if norm_scope in {"all", "daily"} and (repo / "daily").is_dir() and len(results) < limit:
-        for md in sorted((repo / "daily").glob("*.md"), reverse=True):
-            if len(results) >= limit:
-                break
-            rel = md.relative_to(repo).as_posix()
-            for line in md.read_text(encoding="utf-8", errors="replace").splitlines():
-                stripped = line.strip()
-                if not stripped.startswith("- "):
-                    continue
-                lower = (rel + " " + stripped).lower()
+        if norm_scope in {"all", "tasks"} and (repo / "tasks" / "INDEX.md").is_file():
+            tasks_idx = repo / "tasks" / "INDEX.md"
+            lines = [
+                ln.strip() for ln in tasks_idx.read_text(encoding="utf-8", errors="replace").splitlines()
+                if ln.strip().startswith("- [[")
+            ]
+            task_count = 0
+            for line in reversed(lines):
+                if task_count >= source_limit:
+                    break
+                lower = line.lower()
                 if not matches_ws(lower):
                     continue
-                if terms and not all(term in lower for term in terms):
-                    continue
-                results.append({"kind": "daily", "source": rel, "entry": stripped, "path": str(md)})
-                if len(results) >= limit:
-                    break
+                end = line.find("]]")
+                tid = line[4:end] if end > 4 else ""
+                note_path = (repo / "tasks" / f"{tid}.md") if tid else None
+                body = note_path.read_text(encoding="utf-8", errors="replace") if (note_path and note_path.is_file()) else ""
+                haystack = line + ("\n" + body if body else "")
+                if exact:
+                    if terms and not all(term in haystack.lower() for term in terms):
+                        continue
+                    score = 1.0
+                else:
+                    score = _lexical_match_score(haystack, fallback_terms)
+                    if score <= 0:
+                        continue
+                add(
+                    "task",
+                    "tasks/INDEX.md",
+                    line,
+                    str(note_path) if note_path and note_path.is_file() else str(tasks_idx),
+                    score,
+                    {"task_id": tid},
+                )
+                task_count += 1
 
-    if norm_scope in {"all", "sessions"} and (repo / "sessions").is_dir() and len(results) < limit:
-        for md in sorted((repo / "sessions").glob("*.md"), reverse=True):
-            if len(results) >= limit:
-                break
-            rel = md.relative_to(repo).as_posix()
-            text = md.read_text(encoding="utf-8", errors="replace")
-            lower = (rel + "\n" + text).lower()
-            if not matches_ws(lower) or (terms and not all(term in lower for term in terms)):
-                continue
-            first_h1 = next((ln.lstrip("# ").strip() for ln in text.splitlines() if ln.startswith("# ")), md.stem)
-            results.append({"kind": "session", "source": rel, "entry": first_h1, "path": str(md)})
+    if limit and (terms or not raw_query):
+        collect(exact=True)
+    # Only fall back when nothing matched precisely, so normal exact queries keep their behavior.
+    if limit and not results and fallback_terms:
+        collect(exact=False)
 
-    if norm_scope in {"all", "history"} and (repo / "history" / "INDEX.md").is_file() and len(results) < limit:
-        hist_idx = repo / "history" / "INDEX.md"
-        for line in hist_idx.read_text(encoding="utf-8", errors="replace").splitlines():
-            if len(results) >= limit:
-                break
-            stripped = line.strip()
-            if not stripped.startswith("- "):
-                continue
-            lower = stripped.lower()
-            if not matches_ws(lower):
-                continue
-            match = re.search(r"\[\[(history/[^\]]+)\]\]", stripped)
-            note_path = (repo / f"{match.group(1)}.md") if match else None
-            if terms and not all(term in lower for term in terms):
-                if not (note_path and note_path.is_file()):
-                    continue
-                body = note_path.read_text(encoding="utf-8", errors="replace").lower()
-                if not all(term in body for term in terms):
-                    continue
-            results.append({
-                "kind": "history",
-                "source": match.group(1) if match else "history/INDEX.md",
-                "entry": stripped,
-                "path": str(note_path) if note_path and note_path.is_file() else str(hist_idx),
-            })
-
-    if norm_scope in {"all", "tasks"} and (repo / "tasks" / "INDEX.md").is_file() and len(results) < limit:
-        tasks_idx = repo / "tasks" / "INDEX.md"
-        lines = [
-            ln.strip() for ln in tasks_idx.read_text(encoding="utf-8", errors="replace").splitlines()
-            if ln.strip().startswith("- [[")
-        ]
-        for line in reversed(lines):
-            if len(results) >= limit:
-                break
-            lower = line.lower()
-            if not matches_ws(lower):
-                continue
-            end = line.find("]]")
-            tid = line[4:end] if end > 4 else ""
-            note_path = (repo / "tasks" / f"{tid}.md") if tid else None
-            if terms and not all(term in lower for term in terms):
-                if not (note_path and note_path.is_file()):
-                    continue
-                body = note_path.read_text(encoding="utf-8", errors="replace").lower()
-                if not all(term in body for term in terms):
-                    continue
-            results.append({
-                "kind": "task",
-                "task_id": tid,
-                "entry": line,
-                "path": str(note_path) if note_path and note_path.is_file() else str(tasks_idx),
-            })
-
+    if raw_query and results:
+        selected = _rank_search_results(results, limit)
+    else:
+        selected = results[:limit]
+    entries = [
+        {key: value for key, value in item.items() if not key.startswith("_")}
+        for item in selected
+    ]
     return {
         "scope": norm_scope,
         "memory_repo": str(repo),
-        "count": len(results),
-        "entries": results,
+        "count": len(entries),
+        "entries": entries,
     }
 
 

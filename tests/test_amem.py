@@ -64,8 +64,10 @@ class AmemTests(unittest.TestCase):
         note, = (self.repo / "history" / "dsh").glob("*.md")
         self.assertIn("[[tasks/tb-fixture]]", note.read_text(encoding="utf-8"))
         daily = (self.repo / "daily" / "2026-12-10.md").read_text(encoding="utf-8")
-        self.assertIn("TB/dsh · AI", daily)
-        self.assertEqual(daily.count("fixture reply"), 1)
+        archive = (self.repo / "history" / "daily" / "2026-12-10.md").read_text(encoding="utf-8")
+        self.assertIn("![[history/daily/2026-12-10]]", daily)
+        self.assertIn("TB/dsh · AI", archive)
+        self.assertEqual(archive.count("fixture reply"), 1)
         self.assertEqual(historical.read_text(encoding="utf-8").count("Old entry"), 1)
 
     def test_daily_three_sections_and_multi_turn_highlights_and_noise_filter(self) -> None:
@@ -214,6 +216,7 @@ class AmemTests(unittest.TestCase):
         self.assertEqual(
             names,
             [
+                "memory_submit",
                 "memory_search",
                 "memory_query",
                 "memory_save",

@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 from itertools import islice
@@ -17,10 +18,15 @@ from amem.redact import redact_text
 from amem.store import DAILY_LEARNING, DAILY_READING, atomic_write_text, project_slug, search_memory
 
 CHUNK_SIZE = 12_000
+RETRY_CHUNK_SIZE = 3_000
 STATE_SQL = """
 CREATE TABLE IF NOT EXISTS source (
     path TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, project TEXT NOT NULL,
+    source_day TEXT NOT NULL,
     state TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS maintenance_history (
+    day TEXT PRIMARY KEY
 );
 CREATE TABLE IF NOT EXISTS fact (
     id INTEGER PRIMARY KEY, path TEXT NOT NULL, summary TEXT NOT NULL,
@@ -58,6 +64,15 @@ def _index(repo: Path):
     connection.row_factory = sqlite3.Row
     try:
         connection.executescript(STATE_SQL)
+        if not any(row["name"] == "source_day" for row in connection.execute("PRAGMA table_info(source)")):
+            connection.execute("BEGIN IMMEDIATE")
+            if not any(row["name"] == "source_day" for row in connection.execute("PRAGMA table_info(source)")):
+                connection.execute("ALTER TABLE source ADD COLUMN source_day TEXT NOT NULL DEFAULT ''")
+                paths = connection.execute("SELECT path FROM source").fetchall()
+                connection.executemany("UPDATE source SET source_day=? WHERE path=?", [
+                    (_source_day(repo, row["path"]), row["path"]) for row in paths
+                ])
+            connection.commit()
         indexed = connection.execute("SELECT 1 FROM sqlite_master WHERE name='fact_fts'").fetchone()
         try:
             connection.executescript(FTS_SQL)
@@ -78,22 +93,38 @@ def _note_identity(path: str) -> str:
     return f"{match[1]}/{match[2]}" if match else path
 
 
-def queue_sources(repo: Path, paths: list[tuple[Path, str]]) -> int:
+def _source_day(repo: Path, relative: str) -> str:
+    dated = re.match(r"history/[^/]+/(\d{4}-\d{2}-\d{2})-", relative)
+    if dated:
+        return dated[1]
+    compact = re.match(r"tasks/(?:tb-|artifacts/pl-)(\d{4})(\d{2})(\d{2})-", relative)
+    if compact:
+        return "-".join(compact.groups())
+    try:
+        return datetime.fromtimestamp((repo / relative).stat().st_mtime).date().isoformat()
+    except FileNotFoundError:
+        return ""
+
+
+def queue_sources(
+    repo: Path, paths: list[tuple[Path, str] | tuple[Path, str, str]],
+) -> int:
     rows = []
-    for path, project in paths:
+    for path, project, *day in paths:
         if not path.is_file():
             continue
         relative = path.resolve().relative_to(repo.resolve()).as_posix()
         fingerprint = hashlib.sha256(path.read_bytes()).hexdigest()
-        rows.append((relative, fingerprint, project))
+        source_day = day[0] if day else _source_day(repo, relative)
+        rows.append((relative, fingerprint, project, source_day))
     if not rows:
         return 0
     with _index(repo) as db:
         db.execute("BEGIN IMMEDIATE")
         registered = {_note_identity(row[0]): row[0] for row in db.execute("SELECT path FROM source ORDER BY path")}
         current = {}
-        for relative, fingerprint, project in sorted(rows):
-            current[_note_identity(relative)] = (relative, fingerprint, project)
+        for row in sorted(rows):
+            current[_note_identity(row[0])] = row
         accepted = []
         for identity, row in current.items():
             previous = registered.get(identity)
@@ -104,10 +135,15 @@ def queue_sources(repo: Path, paths: list[tuple[Path, str]]) -> int:
                 db.execute("DELETE FROM source WHERE path=?", (previous,))
             accepted.append(row)
         result = db.executemany("""
-            INSERT INTO source(path,fingerprint,project) VALUES(?,?,?)
+            INSERT INTO source(path,fingerprint,project,source_day) VALUES(?,?,?,?)
             ON CONFLICT(path) DO UPDATE SET fingerprint=excluded.fingerprint,
-                project=excluded.project,state='pending',attempts=0
+                project=excluded.project,source_day=excluded.source_day,
+                state=CASE WHEN source.fingerprint<>excluded.fingerprint OR source.project<>excluded.project
+                           THEN 'pending' ELSE source.state END,
+                attempts=CASE WHEN source.fingerprint<>excluded.fingerprint OR source.project<>excluded.project
+                              THEN 0 ELSE source.attempts END
             WHERE source.fingerprint<>excluded.fingerprint OR source.project<>excluded.project
+                OR source.source_day<>excluded.source_day
         """, accepted)
         return result.rowcount
 
@@ -125,24 +161,26 @@ def ingest_file(path: Path, project: str, repo: Path) -> dict:
     return {"path": str(output), "state": "pending" if changed else "unchanged"}
 
 
-def _chunks(text: str):
-    while len(text) > CHUNK_SIZE:
-        end = text.rfind("\n", 0, CHUNK_SIZE)
-        if end < CHUNK_SIZE // 2:
-            end = CHUNK_SIZE
+def _chunks(text: str, size: int = CHUNK_SIZE):
+    while len(text) > size:
+        end = text.rfind("\n", 0, size)
+        if end < size // 2:
+            end = size
         yield text[:end]
         text = text[end:]
     if text:
         yield text
 
 
-def _extract(text: str) -> list[dict]:
+def _extract(text: str, *, completion=None, chunk_size: int = CHUNK_SIZE) -> list[dict]:
     result = {}
-    for chunk in _chunks(text):
-        payload = complete_json(
+    completion = completion or complete_json
+    for chunk in _chunks(text, chunk_size):
+        payload = completion(
             '把资料提炼成可复用事实。返回 {"facts":[{"summary":"独立成立的结论",'
             '"keywords":["功能名","对象","同义词"],"evidence":"从资料逐字复制的支持原句"}]}。'
-            '区分计划、完成、合并、部署请求和部署结果。不补造事实，缺少可引用结论时返回空数组。',
+            '区分计划、完成、合并、部署请求和部署结果。evidence 优先摘录能支撑结论的连续短句或短语，'
+            '保留原字、符号和空格，不拼接不相邻的片段。缺少可引用结论时返回空数组。',
             {"source": chunk},
         )
         facts = payload.get("facts")
@@ -168,26 +206,49 @@ def _extract(text: str) -> list[dict]:
     return list(result.values())
 
 
-def distill(repo: Path, limit: int = 3, project: str = "", *,
-            oldest: bool = False, include_details: bool = False) -> dict:
+def _source_results(repo: Path, rows: list[sqlite3.Row], completion, concurrency: int):
+    def extract(row):
+        try:
+            data = (repo / row["path"]).read_bytes()
+            if hashlib.sha256(data).hexdigest() != row["fingerprint"]:
+                raise ModelError("源文件已变化，等待重新登记后提炼")
+            text = redact_text(data.decode("utf-8"))
+            if completion:
+                chunk_size = RETRY_CHUNK_SIZE if row["attempts"] else CHUNK_SIZE
+                return row, _extract(text, completion=completion, chunk_size=chunk_size), None
+            return row, _extract(text), None
+        except (ModelError, OSError, UnicodeError) as exc:
+            return row, [], exc
+
+    if concurrency == 1 or len(rows) < 2:
+        yield from map(extract, rows)
+        return
+    with ThreadPoolExecutor(max_workers=concurrency) as pool:
+        for future in as_completed([pool.submit(extract, row) for row in rows]):
+            yield future.result()
+
+
+def distill(repo: Path, limit: int | None = 3, project: str = "", *,
+            oldest: bool = False, include_details: bool = False,
+            since: str = "", before: str = "", completion=None, concurrency: int = 1) -> dict:
     details: list[dict] = []
     if not model_configured():
         return {"mode": "fallback", "extracted": 0, "facts": details, **status(repo)}
     order = "ASC" if oldest else "DESC"
     with _index(repo) as db:
         rows = db.execute(
-            f"SELECT * FROM source WHERE state='pending' AND (?='' OR project=?) ORDER BY attempts,rowid {order} LIMIT ?",
-            (project, project, limit),
+            f"""SELECT * FROM source WHERE state='pending' AND (?='' OR project=?)
+                AND source_day>=? AND (?='' OR source_day<?)
+                ORDER BY attempts,rowid {order} LIMIT ?""",
+            (project, project, since, before, before, -1 if limit is None else limit),
         ).fetchall()
     completed = 0
     errors = []
-    for row in rows:
+    for row, facts, error in _source_results(repo, rows, completion, concurrency):
         source = repo / row["path"]
         try:
-            data = source.read_bytes()
-            if hashlib.sha256(data).hexdigest() != row["fingerprint"]:
-                raise ModelError("源文件已变化，等待重新登记后提炼")
-            facts = _extract(redact_text(data.decode("utf-8")))
+            if error is not None:
+                raise error
             with _index(repo) as db:
                 db.execute("BEGIN IMMEDIATE")
                 existing = db.execute("SELECT fingerprint,state FROM source WHERE path=?", (row["path"],)).fetchone()
@@ -221,6 +282,20 @@ def status(repo: Path) -> dict:
     with _index(repo) as db:
         counts = dict(db.execute("SELECT state, COUNT(*) FROM source GROUP BY state"))
     return {"pending": counts.get("pending", 0), "ready": counts.get("extracted", 0)}
+
+
+def maintenance_pending(repo: Path, since: str) -> tuple[int, int]:
+    with _index(repo) as db:
+        daily, historical = db.execute("""
+            SELECT count(CASE WHEN source_day>=? THEN 1 END), count(CASE WHEN source_day<? THEN 1 END)
+            FROM source WHERE state='pending'
+        """, (since, since)).fetchone()
+    return daily, historical
+
+
+def claim_daily_history_attempt(repo: Path, day: str) -> bool:
+    with _index(repo) as db:
+        return db.execute("INSERT OR IGNORE INTO maintenance_history(day) VALUES(?)", (day,)).rowcount == 1
 
 
 def queue_status(repo: Path, project: str, limit: int) -> dict:

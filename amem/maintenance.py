@@ -1,16 +1,21 @@
-"""Scheduled, bounded consolidation of newly archived and revised knowledge."""
+"""Scheduled extraction of daily materials with a small historical backfill."""
 
 from __future__ import annotations
 
 import fcntl
 import json
-from datetime import datetime
+import os
+from contextlib import ExitStack
+from datetime import date, datetime
 from pathlib import Path
 
-from amem.knowledge import distill, find_knowledge
+from amem.knowledge import claim_daily_history_attempt, distill, find_knowledge, maintenance_pending, status
 from amem.llm import ModelError, complete_json, model_configured
 from amem.redact import redact_text
 from amem.store import atomic_write_text, log_daily_progress, resolve_memory_repo, search_memory
+from amem.tb_distill import tb_completion_pool
+
+TB_CONCURRENCY = 3
 
 
 def _review(repo: Path, fresh: list[dict]) -> list[dict]:
@@ -66,38 +71,69 @@ def _review(repo: Path, fresh: list[dict]) -> list[dict]:
     return findings
 
 
-def run(repo: Path) -> dict:
-    if not model_configured():
-        raise ModelError("已保存的模型配置或凭据不可用，待提炼队列保持原状")
-    recent = distill(repo, limit=3, include_details=True)
-    backlog = distill(repo, limit=1, oldest=True, include_details=True)
-    fresh = [*recent["facts"], *backlog["facts"]]
-    errors = [*recent.get("errors", []), *backlog.get("errors", [])]
+def run(repo: Path, *, daily_since: date, today: date, use_tb: bool = False) -> dict:
+    since = daily_since.isoformat()
+    daily_pending, historical_pending = maintenance_pending(repo, since)
+    daily_processed = historical_processed = 0
+    fresh = []
+    errors = []
+    completion = None
+    try:
+        with ExitStack() as stack:
+            if (daily_pending or historical_pending) and not model_configured():
+                raise ModelError("已保存的模型配置或凭据不可用，待提炼队列保持原状")
+            if daily_pending:
+                if use_tb:
+                    completion = stack.enter_context(tb_completion_pool(TB_CONCURRENCY))
+                daily = distill(repo, limit=None, since=since, include_details=True,
+                                completion=completion, concurrency=TB_CONCURRENCY if completion else 1)
+                daily_processed = daily["extracted"]
+                fresh.extend(daily["facts"])
+                errors.extend(daily.get("errors", []))
+            daily_pending, historical_pending = maintenance_pending(repo, since)
+            if not daily_pending and historical_pending and claim_daily_history_attempt(repo, today.isoformat()):
+                if use_tb and completion is None:
+                    completion = stack.enter_context(tb_completion_pool(TB_CONCURRENCY))
+                backlog = distill(repo, limit=1, before=since, oldest=True, include_details=True, completion=completion)
+                historical_processed = backlog["extracted"]
+                fresh.extend(backlog["facts"])
+                errors.extend(backlog.get("errors", []))
+    except (ModelError, OSError) as exc:
+        errors.append({"source": "tb" if use_tb else "model", "error": str(exc)})
+    daily_pending, historical_pending = maintenance_pending(repo, since)
     findings = []
     try:
         findings = _review(repo, fresh)
     except ModelError as exc:
         errors.append({"source": "cross-reference", "error": str(exc)})
     timestamp = datetime.now().astimezone()
-    note = repo / "knowledge" / "maintenance" / f"{timestamp.date().isoformat()}.md"
+    note = repo / "knowledge" / "maintenance" / f"{today.isoformat()}.md"
     summary = {
         "completed_at": timestamp.isoformat(timespec="seconds"),
-        "sources_processed": recent["extracted"] + backlog["extracted"],
+        "daily_since": since, "distill_backend": "tb" if use_tb else "model",
+        "daily_processed": daily_processed, "daily_pending": daily_pending,
+        "historical_processed": historical_processed, "historical_pending": historical_pending,
+        "sources_processed": daily_processed + historical_processed,
         "facts_extracted": len(fresh), "review_items": len(findings),
-        "pending": backlog["pending"], "ready": backlog["ready"],
+        "pending": daily_pending + historical_pending, "ready": status(repo)["ready"],
         "errors": errors, "report": str(note),
     }
+    if not (summary["sources_processed"] or daily_pending or errors):
+        return summary
     lines = [
-        f"# {timestamp.date().isoformat()} 知识整理", "",
-        f"处理 {summary['sources_processed']} 份，提炼 {len(fresh)} 条，待提炼 {summary['pending']} 份。", "",
-        "## 新增或更新知识", "",
+        f"## {timestamp.strftime('%H:%M:%S')} 整理结果", "",
+        f"每日资料处理 {daily_processed} 份，待提炼 {daily_pending} 份。"
+        f"历史资料处理 {historical_processed} 份，待提炼 {historical_pending} 份。"
+        f"共提炼 {len(fresh)} 条。", "",
+        "### 新增或更新知识", "",
         *(f"- {item['summary']}（来源 `{item['source']}`）" for item in fresh),
-        "", "## 待复核", "",
+        "", "### 待复核", "",
         *(f"- **{item['kind']}** {item['note']} · " + "、".join(f"`{path}`" for path in item["sources"]) for item in findings),
-        "", "## 执行问题", "",
+        "", "### 执行问题", "",
         *(f"- `{item['source']}` · {item['error']}" for item in errors),
     ]
-    atomic_write_text(note, "\n".join(lines).rstrip() + "\n")
+    previous = note.read_text(encoding="utf-8").rstrip() if note.exists() else f"# {today.isoformat()} 知识整理"
+    atomic_write_text(note, previous + "\n\n" + "\n".join(lines).rstrip() + "\n")
     return summary
 
 
@@ -110,19 +146,24 @@ def main() -> None:
         except BlockingIOError:
             return
         repo = resolve_memory_repo()
-        summary = run(repo)
-        if summary["sources_processed"] or summary["errors"]:
+        today = datetime.now().astimezone().date()
+        daily_since = date.fromisoformat(os.environ["AMEM_DAILY_SINCE"])
+        summary = run(repo, daily_since=daily_since, today=today,
+                      use_tb=os.environ.get("AMEM_DISTILL_BACKEND") == "tb")
+        blocked = summary["daily_pending"] or summary["errors"]
+        if summary["sources_processed"] or blocked:
             report = Path(summary["report"]).relative_to(repo).with_suffix("").as_posix()
             log_daily_progress(
                 "每日知识整理", project="agent-memory", agent="amem", key="knowledge-maintenance",
-                summary=f"处理 {summary['sources_processed']} 份，提炼 {summary['facts_extracted']} 条，"
-                        f"待复核 {summary['review_items']} 条，余 {summary['pending']} 份。[[{report}]]",
-                status="blocked" if summary["errors"] else "done", memory_repo=repo,
+                summary=f"每日资料处理 {summary['daily_processed']} 份，待提炼 {summary['daily_pending']} 份。"
+                        f"历史资料处理 {summary['historical_processed']} 份，待提炼 {summary['historical_pending']} 份。"
+                        f"本轮提炼 {summary['facts_extracted']} 条。[[{report}]]",
+                status="blocked" if blocked else "done", memory_repo=repo,
             )
         atomic_write_text(cache / "knowledge-maintenance.json",
                           json.dumps(summary, ensure_ascii=False, indent=2) + "\n")
         print(json.dumps(summary, ensure_ascii=False), flush=True)
-        if summary["errors"]:
+        if blocked:
             raise SystemExit(1)
 
 

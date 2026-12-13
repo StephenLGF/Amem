@@ -20,6 +20,13 @@ from amem.store import (
 
 USAGE = """amem - 个人记忆体外扩展（跨 Agent Obsidian 知识库 CLI，默认仓库 ~/agent-memory）
 
+【零、Agent 统一写入（推荐）】
+  amem submit          从 JSON 文件或 stdin 提交一条带证据的记忆（daily/doc/learn/remember）
+                       共享 schema 校验，校验通过后复用现有存储；合法提交按稳定 key 原地更新
+                       用法：amem submit --file PATH|- [--json] [--memory-repo DIR]
+                       示例：amem submit --file payload.json --json
+                       （兼容入口 amem daily log / docs add / remember / learn 继续保留，供历史自动化调用）
+
 【一、日常记录与检索（看了什么 / 做了什么 / 学会了什么）】
   amem daily log       记录或按 --key 原地更新今日进展/里程碑/阻塞项到 daily/YYYY-MM-DD.md
   amem daily show      查看指定日期（默认今天）的日报全景
@@ -34,9 +41,9 @@ USAGE = """amem - 个人记忆体外扩展（跨 Agent Obsidian 知识库 CLI，
   amem git-report      统计指定仓库某天的精确 commit 明细、增删行数与未提交改动
 
 【二、自动采集与增量同步】
-  amem history sync    增量清洗归档 Antigravity/Codex/Claude/DSH/TB 对话、Git 统计与 TB 流水线报告产物
+  amem history sync    增量清洗归档 Antigravity/Codex/Claude/Cursor/DSH/OpenClaw/TB 对话、Git 统计与 TB 流水线报告产物
   amem feishu chats    列出当前 lark-cli 用户身份加入的全部飞书群（按最近活跃排序）
-  amem feishu sync     按群游标增量同步飞书群高信号（文档/PR 链接、@我、我发言），支持 --dry-run / --links-only
+  amem feishu sync     按群游标同步文档/PR、@我、需求/代码讨论与决策，支持 --dry-run / --links-only
 
 【三、知识提炼与问答】
   amem ingest          导入本地文件（脱敏写入 sessions/inputs/）并加入待提炼队列
@@ -47,6 +54,7 @@ USAGE = """amem - 个人记忆体外扩展（跨 Agent Obsidian 知识库 CLI，
 【四、Agent 集成与帮助】
   amem mcp             启动独立 stdio MCP Server（供 Antigravity / Codex / Claude / DSH 挂载）
   amem hook            处理各 Agent 结束钩子（antigravity-stop / claude-stop / codex-notify）
+  amem status          只读查看归档与知识整理状态（不初始化数据库、不调用模型）
   amem help [子命令]   查看中文总览或指定子命令的详细用法与示例（如：amem help feishu）
   amem version         显示当前版本号
 
@@ -54,6 +62,36 @@ USAGE = """amem - 个人记忆体外扩展（跨 Agent Obsidian 知识库 CLI，
 """
 
 SUBCOMMAND_HELP: dict[str, str] = {
+    "submit": """amem submit - Agent 统一结构化提交入口（推荐；共享 schema + 校验后复用现有存储）
+
+用法：
+  amem submit --file PATH|- [--json] [--memory-repo DIR]
+  amem submit --help
+
+说明：
+  - JSON 对象必填 kind/agent/project/key/title/summary/evidence，其中 kind 为 daily|doc|learn|remember。
+  - evidence 至少一条 {\"type\":\"commit|doc|pr|session|task|file\",\"ref\":\"...\"}。
+  - daily 另必填 status(done|doing|blocked)；doc 必填 location/role，prd|ref 必须有结构化 body；
+    learn 必填 before；remember 必填 section。
+  - 未知字段、非法类型、缺失字段和错误枚举都会逐字段报错并给出示例；校验失败绝不落盘。
+  - 同一稳定 key 的合法提交原地更新；MCP 对应工具为 memory_submit，接收同一个 JSON 对象。
+  - 兼容：amem daily log / docs add / remember / learn 保留，历史自动化可继续调用。
+
+日报示例（daily.json）：
+  {"kind":"daily","agent":"codex","project":"amem","key":"submit-contract",
+   "title":"统一 Agent 提交入口","summary":"新增 schema 校验并复用现有存储","status":"done",
+   "evidence":[{"type":"commit","ref":"1234567890abcdef1234567890abcdef12345678"}]}
+
+文档 PRD 示例：
+  {"kind":"doc","agent":"codex","project":"amem","key":"prd-submit-contract",
+   "title":"统一提交协议 PRD","summary":"PRD 要点已归档",
+   "location":"https://example.feishu.cn/docx/<token>","role":"prd",
+   "body":"## 核心诉求\\n- Agent 统一走 amem submit\\n- 校验失败不落盘",
+   "evidence":[{"type":"doc","ref":"https://example.feishu.cn/docx/<token>"}]}
+
+stdin 提交：
+  cat daily.json | amem submit --file - --json
+""",
     "daily": """amem daily - 每日工作进度与日报查看
 
 用法：
@@ -65,6 +103,8 @@ SUBCOMMAND_HELP: dict[str, str] = {
 示例：
   amem daily log --project apps --key apps-sec --status doing --title "二轮漏洞整改" --summary "本地修 6 项，剩余 P0 待复测"
   amem daily show --date 2026-12-11
+
+Agent 日常写入请优先使用：amem submit --file - （带 evidence，共享校验；本命令保留兼容）
 """,
     "docs": """amem docs - 跨项目横向文档、飞书表格、PR 与外部 PRD 索引（docs/INDEX.md + docs/refs/）
 
@@ -80,6 +120,8 @@ SUBCOMMAND_HELP: dict[str, str] = {
 示例：
   amem docs search "二轮漏洞扫描清单"
   amem docs add --role prd --title "目录删除需求" --location "https://..." --project plugin-test-manager --key prd-folder --body "## 核心诉求..."
+
+Agent 日常写入请优先使用：amem submit --file - （kind=doc，带 evidence；本命令保留兼容）
 """,
     "remember": """amem remember - 写入/原地更新项目功能知识库（projects/<repo>.md）
 
@@ -89,6 +131,8 @@ SUBCOMMAND_HELP: dict[str, str] = {
 
 示例：
   amem remember --topic projects/plugin-test-manager --section "测试用例库与目录树管理" --title "空目录删除规则" --summary "仅目录内存在事项时展示勾选项与进度条"
+
+Agent 日常写入请优先使用：amem submit --file - （kind=remember，带 evidence；本命令保留兼容）
 """,
     "learn": """amem learn - 记录个人认知纠偏与经验（learnings.md）
 
@@ -98,6 +142,8 @@ SUBCOMMAND_HELP: dict[str, str] = {
 
 示例：
   amem learn --title "项目知识库按功能写" --before "堆历史会话和日报链接" --summary "按功能模块写常青文档，演进交给 Git" --source "Obsidian 讨论"
+
+Agent 日常写入请优先使用：amem submit --file - （kind=learn，带 evidence；本命令保留兼容）
 """,
     "promote": """amem promote - 将 TB 任务或历史会话笔记提炼进长期记忆
 
@@ -117,7 +163,7 @@ SUBCOMMAND_HELP: dict[str, str] = {
     "history": """amem history - 清洗归档本机各 AI 会话、Git 统计与 TB 任务/流水线产物
 
 用法：
-  amem history sync [--sources antigravity,codex,claude,dsh,tb] [--since YYYY-MM-DD] [--memory-repo DIR] [--json]
+  amem history sync [--sources antigravity,codex,claude,cursor,dsh,openclaw,tb] [--since YYYY-MM-DD] [--memory-repo DIR] [--json]
 """,
     "feishu": """amem feishu - 基于 lark-cli 用户身份的飞书群增量同步（自动发现新群、按群维护游标）
 
@@ -134,7 +180,7 @@ SUBCOMMAND_HELP: dict[str, str] = {
 示例：
   amem feishu chats
   amem feishu sync --since 7d --dry-run
-  amem feishu sync --chat 示例交付群 --since 90d --links-only
+  amem feishu sync --chat 大疆交付群 --since 90d --links-only
 """,
     "ingest": """amem ingest - 导入本地文档（脱敏落 sessions/inputs/）并加入 distill 待提炼队列
 
@@ -156,6 +202,15 @@ SUBCOMMAND_HELP: dict[str, str] = {
 
 用法：
   amem chat [--project 项目] [--limit N] [--memory-repo DIR] [--llm | --no-llm] [--json]
+""",
+    "status": """amem status - 只读查看归档同步与知识整理运行状态
+
+用法：
+  amem status [--memory-repo DIR] [--json]
+
+说明：
+  - 读取本机归档/整理状态，并以只读 SQLite 实时计算待提炼数量
+  - 状态或索引不可用时对应字段为 null；不初始化数据库、不联网、不调用模型
 """,
     "mcp": """amem mcp - 启动独立 stdio MCP Server（挂载到 Antigravity / Codex / Claude / DSH）
 
@@ -196,6 +251,10 @@ def main(argv: list[str] | None = None) -> int:
             from amem.chat import main as chat_main
 
             return chat_main(rest)
+        if cmd == "status":
+            return _cmd_status(rest)
+        if cmd == "submit":
+            return _cmd_submit(rest)
         if cmd in {"ingest", "distill", "ask"}:
             return _cmd_knowledge(cmd, rest)
         if cmd == "daily":
@@ -224,6 +283,118 @@ def main(argv: list[str] | None = None) -> int:
     except (ValueError, FileNotFoundError, OSError, RuntimeError) as exc:
         print(f"amem: {exc}", file=sys.stderr)
         return 1
+
+
+def _cmd_status(argv: list[str]) -> int:
+    from amem.health import read_status
+    from amem.store import resolve_memory_repo
+
+    parser = argparse.ArgumentParser(
+        prog="amem status",
+        description="只读查看归档同步与知识整理状态；不初始化数据库、不联网、不调用模型。",
+    )
+    parser.add_argument("--memory-repo", help="记忆仓库目录（默认与全局配置一致）")
+    parser.add_argument("--json", action="store_true", help="输出白名单字段的 JSON")
+    args = parser.parse_args(argv)
+    result = read_status(resolve_memory_repo(args.memory_repo))
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
+    def display(value: object) -> str:
+        return "null" if value is None else str(value)
+
+    archive, extraction = result["archive"], result["extraction"]
+    print("归档同步：")
+    print(f"  最后成功：{display(archive['last_success'])}")
+    print(f"  清洗后端：{display(archive['cleanup_backend'])}")
+    print("知识整理：")
+    print(f"  提炼后端：{display(extraction['distill_backend'])}")
+    print(f"  每日待提炼：{display(extraction['daily_pending'])}")
+    print(f"  历史待提炼：{display(extraction['historical_pending'])}")
+    print(f"  上次失败数：{display(extraction['error_count'])}")
+    return 0
+
+
+def _cmd_submit(argv: list[str]) -> int:
+    from amem.submission import SubmissionError, example_for, submit_memory
+
+    p = argparse.ArgumentParser(
+        prog="amem submit",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description=(
+            "Agent 统一结构化提交入口：读取一个 JSON 对象，先做共享 schema 校验，"
+            "再复用 daily/docs/memory 现有存储。校验失败不会写入任何文件。"
+        ),
+        epilog=(
+            "必填：kind(daily|doc|learn|remember), agent, project, key, title, summary, evidence。\n"
+            "  daily 另需 status(done|doing|blocked)；doc 需 location/role（role=prd|ref 时需 body）；\n"
+            "  learn 需 before；remember 需 section。evidence 每项为 {type,ref}，\n"
+            "  type 仅限 commit/doc/pr/session/task/file。\n\n"
+            "示例：\n"
+            '  amem submit --file daily.json --json\n'
+            '  cat payload.json | amem submit --file - --memory-repo ~/agent-memory --json\n'
+            '  amem submit --file payload.json --json\n\n'
+            "日报 JSON 示例：\n"
+            + json.dumps(example_for("daily"), ensure_ascii=False, indent=2)
+            + "\n\n文档 PRD JSON 示例：\n"
+            + json.dumps(example_for("doc"), ensure_ascii=False, indent=2)
+        ),
+    )
+    p.add_argument("--file", required=True, metavar="PATH|-", help="JSON 文件路径；- 表示从 stdin 读取")
+    p.add_argument("--json", action="store_true", help="以 JSON 输出结果或结构化错误")
+    p.add_argument("--memory-repo", help="记忆仓库目录（默认 AMEM_REPO 或 ~/agent-memory）")
+    a = p.parse_args(argv)
+
+    try:
+        raw = sys.stdin.read() if a.file == "-" else Path(a.file).expanduser().read_text(encoding="utf-8")
+    except OSError as exc:
+        if a.json:
+            print(json.dumps({
+                "ok": False,
+                "error": f"无法读取 --file：{exc}",
+                "example": example_for("daily"),
+            }, ensure_ascii=False))
+        else:
+            print(f"amem: 无法读取 --file：{exc}", file=sys.stderr)
+        return 1
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        message = f"字段 file 不是合法 JSON：{exc.msg}（第 {exc.lineno} 行第 {exc.colno} 列）"
+        if a.json:
+            print(json.dumps({
+                "ok": False,
+                "error": message,
+                "errors": [message],
+                "example": example_for("daily"),
+            }, ensure_ascii=False))
+        else:
+            print(f"amem: {message}；示例：{json.dumps(example_for('daily'), ensure_ascii=False)}", file=sys.stderr)
+        return 1
+    try:
+        result = submit_memory(payload, memory_repo=a.memory_repo)
+    except SubmissionError as exc:
+        if a.json:
+            print(json.dumps({"ok": False, **exc.payload()}, ensure_ascii=False))
+        else:
+            print(f"amem: {exc}", file=sys.stderr)
+        return 1
+
+    if a.json:
+        print(json.dumps({"ok": True, **result}, ensure_ascii=False))
+        return 0
+    kind = result.get("submission_kind", "memory")
+    target = (
+        result.get("path")
+        or result.get("topic_path")
+        or result.get("index_path")
+        or result.get("note_path")
+        or result.get("memory_repo")
+    )
+    verb = "updated" if result.get("updated_existing") else "submitted"
+    print(f"{verb} {kind} [{result.get('submitted_key')}] -> {target}")
+    print(f"  evidence: {len(result.get('evidence') or [])} 条；校验通过，已复用现有存储")
+    return 0
 
 
 def _cmd_knowledge(command: str, argv: list[str]) -> int:

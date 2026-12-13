@@ -31,3 +31,57 @@ class DailyDeliveriesTest(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0].destination, "/Users/example/output/报告.md")
         self.assertEqual(rows[0].action, "创建")
+
+    def test_third_party_only_reference_pending_and_failed_are_citations(self):
+        url = "https://gitee.work/xly-poc/_code/apps/-/pull_requests/991"
+        scenarios = (
+            f"同事已经创建了 [PR 991]({url})，这次仅在报告中引用。",
+            f"同事创建了 [PR 991]({url})。",
+            f"仅引用 [PR 991]({url})。",
+            f"待创建 [PR 991]({url})。",
+            f"创建失败 [PR 991]({url})。",
+            f"未能创建 [PR 991]({url})。",
+        )
+        for text in scenarios:
+            with self.subTest(text=text):
+                rows = collect_artifacts(text, "history/codex/example")
+                self.assertEqual([row.action for row in rows], ["引用"])
+
+    def test_explicit_own_creation_and_update_keep_default_summary(self):
+        doc = "https://x.feishu.cn/docx/abc"
+        base = "https://x.feishu.cn/base/abcd?table=tbl111"
+        rows = collect_artifacts(
+            f"我已创建 [设计文档]({doc})。\n我更新了 [跟踪表]({base})。",
+            "history/codex/example",
+        )
+        self.assertEqual([row.action for row in rows], ["创建", "更新"])
+        rendered = render_artifacts(rows)
+        self.assertIn("**会话中明确记录创建且有地址**", rendered)
+        self.assertIn("**明确更新** · 表格 1 个", rendered)
+
+    def test_same_sentence_keeps_third_party_link_out_of_own_action(self):
+        cited = "https://gitee.work/a/b/pull_requests/991"
+        mine = "https://gitee.work/a/b/pull_requests/992"
+        rows = collect_artifacts(
+            f"同事创建了 [PR 991]({cited})，我创建了 [PR 992]({mine})。",
+            "history/codex/example",
+        )
+        self.assertEqual([row.action for row in rows], ["引用", "创建"])
+
+    def test_list_intro_does_not_leak_across_a_blank_line(self):
+        base = "https://x.feishu.cn/base/abcd?table=blk999"
+        rows = collect_artifacts(
+            f"已新建了 1 个总览仪表盘。\n\n- **历史看板参考**：\n  {base}",
+            "history/codex/example",
+        )
+        self.assertEqual([row.action for row in rows], ["引用"])
+
+    def test_url_dedup_prefers_the_strongest_action(self):
+        url = "https://gitee.work/a/b/pull_requests/991"
+        rows = collect_artifacts(
+            f"这次仅引用 [PR 991]({url})。\n我已创建 [同一个 PR]({url})。",
+            "history/codex/example",
+        )
+        rendered = render_artifacts(rows)
+        self.assertEqual(rendered.count(url), 1)
+        self.assertIn("PR 1 个", rendered)

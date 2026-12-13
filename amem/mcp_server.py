@@ -18,19 +18,40 @@ from amem.store import (
     resolve_memory_repo,
     search_memory,
 )
+from amem.submission import SUBMISSION_SCHEMA, SubmissionError, submit_memory
 
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 
 SERVER_INSTRUCTIONS = (
     "Personal external memory (exocortex) in Obsidian (~/agent-memory) shared across Antigravity, Codex, Claude Code, and DSH. "
-    "Tracks three pillars: (1) What the user READ (external PRDs/specs -> docs_register role='prd'|'ref' with structured body in docs/refs/); "
-    "(2) What the user DID (code commits/diffstats + authored docs/tables/PRs -> daily_log & docs_register role='output'); "
-    "(3) What the user LEARNED (corrections from discussions/reviews -> memory_save topic='learnings' with before/summary; "
-    "project feature specs -> memory_save topic='projects/<repo>' section='<feature>', evergreen & Git-tracked, never linking to daily/). "
+    "RECOMMENDED AGENT WRITE PATH: call memory_submit with ONE JSON object "
+    "{kind:'daily'|'doc'|'learn'|'remember', agent, project, key, title, summary, "
+    "evidence:[{type:'commit'|'doc'|'pr'|'session'|'task'|'file', ref}], ...}. "
+    "The same object works with CLI `amem submit --file PATH|-`; both share one schema and validate before writing. "
+    "Kind requirements: daily also needs status done|doing|blocked; doc needs location/role and a structured body for prd|ref; "
+    "learn needs before; remember needs section. Stable key updates in place and evidence is preserved. "
+    "Tracks three pillars: (1) What the user READ (external PRDs/specs -> memory_submit kind='doc' role='prd'|'ref' with structured body in docs/refs/); "
+    "(2) What the user DID (code commits/diffstats + authored docs/tables/PRs -> memory_submit kind='daily' & kind='doc' role='output'); "
+    "(3) What the user LEARNED (corrections from discussions/reviews -> memory_submit kind='learn' with before/summary; "
+    "project feature specs -> memory_submit kind='remember' section='<feature>', evergreen & Git-tracked, never linking to daily/). "
+    "Legacy tools memory_save/daily_log/docs_register remain for compatibility, but are no longer the recommended agent write path. "
     "Always call docs_search first when asked where a doc/PRD/table/PR is. Never store secrets."
 )
 
 TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "memory_submit",
+        "description": (
+            "RECOMMENDED unified agent write entry. Accepts exactly one JSON object with kind=daily|doc|learn|remember, "
+            "agent, project, key, title, summary, and at least one evidence {type,ref}. Shared schema with "
+            "`amem submit --file`; validation runs before any write and invalid requests are never partially persisted. "
+            "Kind extras: daily status=done|doing|blocked; doc location+role (prd/ref need structured body); learn before; "
+            "remember section. Stable key updates in place and preserves evidence. "
+            "Legacy daily_log/docs_register/memory_save remain for compatibility."
+        ),
+        "inputSchema": SUBMISSION_SCHEMA,
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False},
+    },
     {
         "name": "memory_search",
         "description": (
@@ -160,7 +181,7 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "history_sync",
         "description": (
-            "Incrementally archive local Antigravity/Codex/Claude/DSH/TB histories into ~/agent-memory/history, "
+            "Incrementally archive local Antigravity/Codex/Claude/Cursor/DSH/OpenClaw/TB histories into ~/agent-memory/history, "
             "extract conversation process & deliverables, and update daily code/commit stats."
         ),
         "inputSchema": {
@@ -260,6 +281,13 @@ TOOLS: list[dict[str, Any]] = [
 
 def call_tool(name: str, arguments: dict[str, Any] | None, memory_repo: Path) -> tuple[dict[str, Any], bool]:
     args = arguments if isinstance(arguments, dict) else {}
+    if name == "memory_submit":
+        try:
+            return submit_memory(args, memory_repo=memory_repo), False
+        except SubmissionError as exc:
+            return exc.payload(), True
+        except (ValueError, FileNotFoundError, OSError) as exc:
+            return {"error": str(exc)}, True
     if name == "memory_search":
         raw_limit = args.get("limit", 15)
         if isinstance(raw_limit, bool) or not isinstance(raw_limit, int) or raw_limit < 1:

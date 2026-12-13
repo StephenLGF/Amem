@@ -160,9 +160,64 @@ class FeishuSyncTest(unittest.TestCase):
             runner=runner,
             now=self.now,
         )
-        self.assertEqual(res2["messages_scanned"], 0)
+        self.assertEqual(res2["messages_scanned"], 5)
         self.assertEqual(res2["signals_matched"], 0)
         self.assertEqual(res2["docs_added_count"], 0)
+        self.assertEqual(inbox_text.count("[msg:om_2]"), 1)
+        self.assertEqual(inbox_text.count("[msg:om_3]"), 1)
+
+    def test_new_discussion_rewrites_old_context_once_without_daily_duplicates(self) -> None:
+        chats = [{"chat_id": "oc_demo", "name": "示例项目交付群", "chat_status": "normal"}]
+        messages = [
+            {"message_id": "om_context", "create_time": "2026-12-11 10:00", "msg_type": "text", "deleted": False, "sender": {"id": "ou_other", "name": "张同学"}, "content": "候选值是 pending 和 done。"},
+            {"message_id": "om_signal", "create_time": "2026-12-11 10:01", "msg_type": "text", "deleted": False, "sender": {"id": "ou_other", "name": "张同学"}, "content": "决定采用这个接口方案，并补充回归测试。"},
+        ]
+        def runner(args: list[str]) -> dict[str, Any]:
+            if args[:2] == ["im", "+chat-messages-list"]:
+                return {"ok": True, "data": {"messages": messages[:1]}}
+            return base_runner(args)
+        base_runner = self._make_runner(chats, {"oc_demo": messages})
+        kwargs = dict(memory_repo=self.repo, state_path=self.state, config_path=self.config, runner=runner, now=self.now)
+        # A non-signal message is seen first; a later decision reuses it as context.
+        first = sync_feishu_chats(since="7d", **kwargs)
+        self.assertEqual(first["signals_matched"], 0)
+        kwargs["runner"] = base_runner
+        second = sync_feishu_chats(**kwargs)
+        self.assertEqual(second["signals_matched"], 1)
+        path = self.repo / "inbox" / "feishu" / "2026-12-11.md"
+        text = path.read_text(encoding="utf-8")
+        self.assertEqual(text.count("[msg:om_context]"), 1)
+        self.assertIn("pending 和 done", text)
+        self.assertIn("有效讨论", text)
+        daily_path = self.repo / "daily" / "2026-12-11.md"
+        daily = daily_path.read_text(encoding="utf-8")
+        self.assertNotIn("候选值", daily)
+        old_daily = daily
+        third = sync_feishu_chats(**kwargs)
+        self.assertEqual(third["signals_matched"], 0)
+        self.assertEqual(third["daily_updates"], [])
+        self.assertEqual(path.read_text(encoding="utf-8"), text)
+        self.assertEqual(daily_path.read_text(encoding="utf-8"), old_daily)
+
+    def test_full_message_update_replaces_old_quoted_body_and_redacts(self) -> None:
+        from amem.feishu import _write_inbox_items
+
+        def item(content: str) -> dict[str, Any]:
+            return {"message_id": "om_long", "hm": "10:00", "sender_name": "张同学", "signals": ["discussion"], "app_link": "", "content": content, "snippet": content}
+
+        path = self.repo / "inbox" / "feishu" / "2026-12-11.md"
+        _write_inbox_items(self.repo, "2026-12-11", "示例项目交付群", "oc_demo", [item("旧第一行\n旧第二行")])
+        from amem.redact import redact_text
+        body = redact_text("新完整正文\n" + "甲" * 14000 + "\ntoken=fixture-secret-value\n最后一行")
+        _write_inbox_items(self.repo, "2026-12-11", "示例项目交付群", "oc_demo", [item(body)])
+        text = path.read_text(encoding="utf-8")
+        self.assertEqual(text.count("[msg:om_long]"), 1)
+        self.assertNotIn("旧第一行", text)
+        self.assertNotIn("旧第二行", text)
+        self.assertIn("最后一行", text)
+        self.assertNotIn("fixture-secret-value", text)
+        _write_inbox_items(self.repo, "2026-12-11", "示例项目交付群", "oc_demo", [item(body)])
+        self.assertEqual(path.read_text(encoding="utf-8"), text)
 
     def test_links_only_mode_skips_inbox_and_daily(self) -> None:
         chats = [{"chat_id": "oc_apps", "name": "Apps 讨论群", "chat_status": "normal"}]
@@ -250,6 +305,7 @@ class FeishuSyncTest(unittest.TestCase):
             self.assertEqual(
                 summary_ok["feishu_sync"],
                 {
+                    "status": "success",
                     "chats_scanned": 1,
                     "messages_scanned": 1,
                     "signals_matched": 1,
@@ -268,7 +324,11 @@ class FeishuSyncTest(unittest.TestCase):
 
             summary_err = json.loads(state_file.read_text(encoding="utf-8"))
             self.assertEqual(summary_err["sources"], {"codex": 1, "antigravity": 0})
-            self.assertEqual(summary_err["feishu_sync"], {"error": "lark-cli user 身份不可用"})
+            self.assertEqual(
+                summary_err["feishu_sync"],
+                {"status": "failed", "errors_count": 0, "error": "feishu_sync_failed"},
+            )
+            self.assertNotIn("身份不可用", state_file.read_text(encoding="utf-8"))
 
         # 3) AMEM_FEISHU_SYNC=0 skips Feishu sync
         with patch.dict(
