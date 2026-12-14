@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import math
 import os
 import socket
 import uuid
@@ -525,6 +526,52 @@ class _ElasticClient:
         return results
 
 
+    def search_ranked(self, query: str, *, project: str = "", tags: Iterable[str] = (),
+                      source_day: str = "", limit: int = 15) -> list[dict[str, Any]]:
+        """Retrieve independent field tiers in one HTTP request using native ES scores."""
+        text = query.casefold().strip("。！？!? \t\n")
+        words = tuple(dict.fromkeys(text.split()))
+        if not words or not 1 <= limit <= 100:
+            return []
+        filters = [{"term": {"tags.raw": tag}} for tag in tags]
+        if project:
+            filters.append({"term": {"project": project}})
+        if source_day:
+            filters.append({"term": {"source_day": source_day}})
+        keyword_clauses = [{"term": {"tags.raw": text}}]
+        if len(words) > 1:
+            keyword_clauses.append({"bool": {"must": [{"term": {"tags.raw": w}} for w in words]}})
+        clauses = [("keyword", {"dis_max": {"queries": keyword_clauses}})]
+        for field, tier in (("summary", "summary"), ("quote", "fragment")):
+            clauses.append((tier, {"bool": {
+                "must": [{"match": {field: {"query": text, "operator": "and"}}}],
+                "should": [{"match_phrase": {field: {"query": text, "boost": 2.0}}}],
+            }}))
+        lines = []
+        for _, clause in clauses:
+            lines.extend(({}, {"size": limit, "track_total_hits": False, "_source": list(_DOCUMENT_FIELDS),
+                               "query": {"bool": {"must": [clause], "filter": filters}}}))
+        payload = ("\n".join(json.dumps(line, ensure_ascii=False, separators=(",", ":"))
+                             for line in lines) + "\n").encode("utf-8")
+        response = self._request("POST", f"/{self._route(self.alias)}/_msearch", body=payload)
+        batches = response.get("responses") if isinstance(response, dict) else None
+        if not isinstance(batches, list) or len(batches) != len(clauses):
+            raise ElasticError("ES ranked search returned an invalid response")
+        rows = []
+        for (tier, _), batch in zip(clauses, batches):
+            if not isinstance(batch, dict) or batch.get("error") or batch.get("timed_out"):
+                raise ElasticError("ES ranked search did not finish all tiers")
+            for hit in _response_hits(batch)[:limit]:
+                if not isinstance(hit, dict) or not isinstance(hit.get("_source"), dict):
+                    raise ElasticError("ES ranked search returned an invalid document")
+                score = hit.get("_score")
+                if type(score) not in (int, float) or not math.isfinite(score) or score < 0:
+                    raise ElasticError("ES ranked search returned an invalid score")
+                item = {key: value for key, value in hit["_source"].items() if key in _FIELD_SET}
+                rows.append({**item, "match_field": tier, "es_score": score})
+        return rows
+
+
 def _client(*, alias: str = _ALIAS) -> _ElasticClient:
     base_url = _configured_url()
     if base_url is None:
@@ -557,3 +604,10 @@ def search(query: str, *, project: str = "", tags: Iterable[str] = (), limit: in
     """Return source document dictionaries; never suppress a service failure."""
 
     return _client(alias=alias).search(query, project=project, tags=tags, limit=limit, identities_only=identities_only)
+
+
+
+def search_ranked(query: str, *, project: str = "", tags: Iterable[str] = (),
+                  source_day: str = "", limit: int = 15, alias: str = _ALIAS) -> list[dict[str, Any]]:
+    return _client(alias=alias).search_ranked(query, project=project, tags=tags,
+                                            source_day=source_day, limit=limit)

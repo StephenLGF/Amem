@@ -1018,10 +1018,14 @@ def search_memory(
     include_formal: bool = True,
     evidence_only_docs: bool | None = None,
     tags=(),
+    ranked: bool = False,
+    source_day: str = "",
 ) -> dict[str, Any]:
-    from amem.index_service import normalize_tags
+    from amem.index_service import normalize_source_day, normalize_tags
 
     wanted_tags = normalize_tags(tags)
+    source_day = normalize_source_day(source_day)
+    ranked = ranked or bool(source_day)
     norm_scope = str(scope or "all").strip().lower()
     if norm_scope not in {"all", "docs", "memory", "daily", "sessions", "history", "tasks"}:
         raise ValueError("scope 必须是 all、docs、memory、daily、sessions、history 或 tasks")
@@ -1038,7 +1042,21 @@ def search_memory(
 
     formal_scope = (limit and include_formal and (raw_query or wanted_tags)
                     and norm_scope in {"all", "memory"} and (not ws_filter or project))
-    if formal_scope and raw_query:
+    if source_day and norm_scope not in {"all", "memory"}:
+        raise ValueError("日期过滤仅适用于 all 或 memory 范围的已核验知识")
+    if ranked and formal_scope:
+        from amem.index_service import search_ranked_index, search_ranked_local
+
+        filters = dict(project=project, tags=wanted_tags, source_day=source_day, limit=limit)
+        ranked_hits = search_ranked_index(repo, raw_query, **filters)
+        if not ranked_hits:
+            ranked_hits = search_ranked_local(repo, raw_query, **filters)
+        if ranked_hits or source_day:
+            return {"scope": norm_scope, "memory_repo": str(repo), "count": len(ranked_hits),
+                    "entries": [{"kind": "fact", **item} for item in ranked_hits]}
+    if source_day:
+        return {"scope": norm_scope, "memory_repo": str(repo), "count": 0, "entries": []}
+    if not ranked and formal_scope and raw_query:
         from amem.index_service import search_indexed
 
         remote = search_indexed(repo, raw_query, project=project, tags=wanted_tags, limit=limit)

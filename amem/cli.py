@@ -112,11 +112,11 @@ Agent 日常写入请优先使用：amem submit --file - （kind=learn，带 evi
 用法：
   amem promote NOTE_REF [--summary 提炼摘要] [--topic projects/NAME] [--scope 范围] [--commit] [--json]
 """,
-    "search": """amem search - 全库检索（优先命中 docs/INDEX.md 与项目知识库）
+    "search": """amem search - 按关键词直接检索，不调用模型
 
 用法：
   amem search [关键词] [--scope all|docs|memory|daily|sessions|history|tasks] [--workspace 项目]
-              [--tag 标签 ...] [--limit N] [--no-history] [--json]
+              [--date YYYY-MM-DD] [--tag 标签 ...] [--limit N] [--no-history] [--json]
   amem search history [--project 项目] [--limit N] [--json]
   amem search -- history  # 检索字面关键词 history，不列历史
 
@@ -730,19 +730,25 @@ def _cmd_search(argv: list[str]) -> int:
     p.add_argument("--workspace", default="")
     p.add_argument("--tag", "--tags", dest="tags", action="append", default=[],
                    help="正式知识标签；可重复或逗号分隔，多标签取 AND")
+    p.add_argument("--date", default="", help="按证据来源日期筛选（YYYY-MM-DD，仅 all/memory 已核验证据）")
     p.add_argument("--limit", type=int, default=15)
     p.add_argument("--memory-repo")
     p.add_argument("--no-history", action="store_true", help="不记录本次查询")
     p.add_argument("--json", action="store_true")
     a = p.parse_args(argv)
-    res = search_memory(
-        query=" ".join(a.query),
-        workspace=a.workspace,
-        scope=a.scope,
-        limit=max(1, min(a.limit, 50)),
-        memory_repo=a.memory_repo,
-        tags=a.tags,
-    )
+    try:
+        res = search_memory(
+            query=" ".join(a.query),
+            workspace=a.workspace,
+            scope=a.scope,
+            limit=max(1, min(a.limit, 50)),
+            memory_repo=a.memory_repo,
+            tags=a.tags,
+            ranked=True,
+            source_day=a.date,
+        )
+    except ValueError as exc:
+        p.error(str(exc))
     record(res["memory_repo"], command="search", query=" ".join(a.query), project=a.workspace,
            scope=res["scope"], hits=res["count"], disabled=a.no_history)
     if a.json:

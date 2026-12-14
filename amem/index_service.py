@@ -13,6 +13,7 @@ import importlib
 import json
 import re
 import sqlite3
+from datetime import date
 from itertools import islice
 from pathlib import Path
 from typing import Any, Iterable
@@ -25,6 +26,8 @@ _DOC_FIELDS = (
 )
 _FINGERPRINT = re.compile(r"[0-9a-f]{64}")
 _MAX_CANDIDATE_IDS = 100
+_MATCH_RANK = {'keyword': 3, 'summary': 2, 'fragment': 1}
+_CERT_BONUS = 0.05
 
 
 def _module(name: str):
@@ -164,7 +167,7 @@ def _seal_fragments(db: sqlite3.Connection, documents: list[dict[str, Any]]) -> 
 
 
 def _sealed_fragments(db: sqlite3.Connection, identifiers: tuple[str, ...]) -> dict:
-    if not identifiers or len(identifiers) > _MAX_CANDIDATE_IDS:
+    if not identifiers or len(identifiers) > 3 * _MAX_CANDIDATE_IDS:
         return {}
     placeholders = ",".join("?" for _ in identifiers)
     isolation = ""
@@ -244,6 +247,159 @@ def search_indexed(repo: Path | str, query: str, *, project: str = "",
         return result
     except Exception:  # Unsupported, unavailable and unsealed indexes all fall back locally.
         return []
+
+
+def normalize_source_day(value: str) -> str:
+    if value == "":
+        return value
+    if not isinstance(value, str) or re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value) is None:
+        raise ValueError("日期必须为 YYYY-MM-DD")
+    try:
+        return date.fromisoformat(value).isoformat()
+    except ValueError:
+        raise ValueError("日期必须是有效日期（YYYY-MM-DD）") from None
+
+
+def _matches_field(document, tier, exact, concepts, identifiers) -> bool:
+    from amem.store import _formal_quote_score
+
+    if tier == "keyword":
+        tags = set(normalize_tags(document.get("tags") or ()))
+        return " ".join(exact) in tags or set(exact).issubset(tags)
+    field = {"summary": "summary", "fragment": "quote"}.get(tier)
+    return bool(field and _formal_quote_score(document[field], exact, concepts, identifiers))
+
+
+def _exam_certified_docs(db: sqlite3.Connection, identifiers: tuple[str, ...]) -> set[str]:
+    """Only a valid version-bound receipt can provide a boost. No Markdown reads."""
+    if not identifiers or not db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='candidate_publication'",
+    ).fetchone():
+        return set()
+    from amem.candidate_exam import valid_receipt
+    from amem.candidate_publish import _fact_hash
+
+    marks = ",".join("?" for _ in identifiers)
+    rows = db.execute(f"""SELECT d.document_id,p.candidate_id,p.content_sha256,p.fact_sha256,
+                                  f.path,f.summary,f.keywords,f.evidence
+                          FROM knowledge_evidence d JOIN evidence e ON e.id=d.evidence_id
+                          JOIN knowledge_version v ON v.id=d.version_id
+                          JOIN legacy_fact_state l ON l.version_id=d.version_id AND l.state='active'
+                          JOIN fact f ON f.id=l.fact_id
+                          JOIN candidate_publication p ON p.fact_id=f.id AND p.state='published'
+                             AND p.source_path=e.path AND p.source_fingerprint=e.fingerprint AND p.project=v.project
+                          WHERE d.document_id IN ({marks})""", identifiers)
+    result = set()
+    for row in rows:
+        receipt = valid_receipt(db, row["candidate_id"])
+        if (receipt and receipt["content_sha256"] == row["content_sha256"]
+                and _fact_hash(dict(row)) == row["fact_sha256"]):
+            result.add(row["document_id"])
+    return result
+
+
+def search_ranked_index(repo: Path | str, query: str, *, project: str = "",
+                        tags: Any = (), source_day: str = "", limit: int = 15) -> list[dict[str, Any]]:
+    """Fast Agent search: match by tier; order by relevance within that tier."""
+    from amem.store import _formal_query
+
+    repo = Path(repo).resolve()
+    wanted_tags = normalize_tags(tags)
+    source_day = normalize_source_day(source_day)
+    limit = max(0, int(limit))
+    exact, concepts, identifiers = _formal_query(query)
+    if not exact or not limit or not (repo / ".amem" / "knowledge.sqlite3").is_file():
+        return []
+    try:
+        backend = _elastic_for_repo(repo)
+        if not backend.enabled():
+            return []
+        budget = min(_MAX_CANDIDATE_IDS, limit * 3)
+        remote = backend.search_ranked(query, alias=_vault_alias(repo), project=project,
+                                       source_day=source_day, tags=wanted_tags, limit=budget)
+        candidates = []
+        for raw in islice(remote, 3 * budget):
+            item = _as_dict(raw)
+            identity = _document_identity(item) if item is not None else None
+            if (identity is not None and 0 < len(identity[0]) <= 256 and len(identity[1]) <= 1024
+                    and _FINGERPRINT.fullmatch(identity[2])
+                    and isinstance(item.get("quote"), str) and 0 < len(item["quote"]) <= 900
+                    and isinstance(item.get("summary"), str) and len(item["summary"]) <= 600):
+                candidates.append((identity, item))
+        keys = tuple(dict.fromkeys(identity[0] for identity, _ in candidates))
+        with knowledge._read_index(repo) as db:
+            db.execute("BEGIN")
+            sealed = _sealed_fragments(db, keys)
+            certified = _exam_certified_docs(db, tuple(sealed))
+        rules = knowledge._evaluation_rules(repo) if knowledge._evaluation_isolation_enabled() else {}
+        best = {}
+        for (identifier, path, fingerprint), item in candidates:
+            if identifier not in sealed:
+                continue
+            digest, current_path, current_fingerprint, current_project, current_day = sealed[identifier]
+            if ((path, fingerprint, item.get("project"), item.get("source_day")) !=
+                    (current_path, current_fingerprint, current_project, current_day)
+                    or project and current_project != project or source_day and current_day != source_day
+                    or digest != _fragment_sha(item)
+                    or knowledge._matched_evaluation_rule(repo, path, rules) is not None
+                    or not set(wanted_tags).issubset(normalize_tags(item.get("tags") or ()))):
+                continue
+            tier = item["match_field"]
+            if not _matches_field(item, tier, exact, concepts, identifiers):
+                continue
+            score = float(item["es_score"]) + (_CERT_BONUS if identifier in certified else 0.0)
+            order = (_MATCH_RANK[tier], score)
+            if identifier not in best or order > best[identifier][0]:
+                best[identifier] = (order, _row(item, repo, score=score, backend="elasticsearch") | {
+                    "match_field": tier, "es_score": item["es_score"], "certified": identifier in certified,
+                })
+        ordered = sorted(best.items(), key=lambda pair: (-pair[1][0][0], -pair[1][0][1], pair[0]))
+        return [value[1] for _, value in ordered[:limit]]
+    except (OSError, RuntimeError, TypeError, ValueError, KeyError, sqlite3.Error):
+        return []
+
+
+def search_ranked_local(repo: Path | str, query: str, *, project: str = "",
+                        tags: Any = (), source_day: str = "", limit: int = 15) -> list[dict[str, Any]]:
+    """On an ES miss, use the same tier order over locally verified documents."""
+    from amem.store import _formal_query
+
+    repo = Path(repo).resolve()
+    wanted_tags = set(normalize_tags(tags))
+    source_day = normalize_source_day(source_day)
+    exact, concepts, identifiers = _formal_query(query)
+    if limit <= 0 or not (exact or wanted_tags) or not (repo / ".amem" / "knowledge.sqlite3").is_file():
+        return []
+    try:
+        with knowledge._read_index(repo) as db:
+            db.execute("BEGIN")
+            dates = dict(db.execute("SELECT path,source_day FROM source"))
+            documents = [item for item in _valid_documents(db, repo, project)
+                         if (not source_day or dates.get(item["path"]) == source_day)
+                         and wanted_tags.issubset(item["tags"])]
+            matches = {}
+            for item in documents:
+                tier = next((tier for tier in _MATCH_RANK
+                             if exact and _matches_field(item, tier, exact, concepts, identifiers)), "")
+                if tier or not exact:
+                    matches[str(item["id"])] = (tier, item)
+            match_keys = list(matches)
+            certified = set()
+            for offset in range(0, len(match_keys), _MAX_CANDIDATE_IDS):
+                certified.update(_exam_certified_docs(db, tuple(match_keys[offset:offset + _MAX_CANDIDATE_IDS])))
+    except (OSError, RuntimeError, TypeError, ValueError, KeyError, sqlite3.Error):
+        return []
+    ordered = sorted(matches, key=lambda k: (-_MATCH_RANK.get(matches[k][0], 0), k not in certified, k))
+    results = []
+    for doc_id in ordered[:limit]:
+        tier, row = matches[doc_id]
+        item = _row(dict(row, source_day=dates.get(row["path"], "")), repo,
+                    score=1.0 + (_CERT_BONUS if doc_id in certified else 0.0), backend="local_evidence")
+        item.update(certified=doc_id in certified)
+        if tier:
+            item["match_field"] = tier
+        results.append(item)
+    return results
 
 
 def search_formal(repo: Path | str, query: str, *, project: str = "",

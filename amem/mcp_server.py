@@ -63,7 +63,8 @@ TOOLS: list[dict[str, Any]] = [
         "name": "memory_search",
         "description": (
             "Search the shared Obsidian vault across curated memory (MEMORY.md/projects), daily notes, "
-            "parent sessions, archived conversation history, and TB task notes. This is a raw scoped search; for an official-first answer, use memory_query."
+            "parent sessions, archived conversation history, and TB task notes without calling an LLM. "
+            "Use this first for keywords; for a synthesized answer, use memory_query."
         ),
         "inputSchema": {
             "type": "object",
@@ -75,6 +76,7 @@ TOOLS: list[dict[str, Any]] = [
                     "default": "all",
                 },
                 "workspace": {"type": "string", "description": "Optional workspace path or project name filter."},
+                "date": {"type": "string", "description": "Exact evidence source date YYYY-MM-DD; only all/memory scopes."},
                 "tags": {
                     "type": "array", "items": {"type": "string"}, "default": [],
                     "description": "Optional formal-knowledge tags; every supplied tag must match (AND).",
@@ -327,6 +329,8 @@ def call_tool(name: str, arguments: dict[str, Any] | None, memory_repo: Path) ->
             limit=min(raw_limit, 50),
             memory_repo=memory_repo,
             tags=normalize_tags(args.get("tags", ())),
+            ranked=True,
+            source_day=args.get("date", ""),
         ), False
     if name == "memory_query":
         from amem.index_service import normalize_tags

@@ -125,4 +125,8 @@ def for_repo(repo: Path, backend: Any) -> Any:
         def search(query: str, *, alias: str, **kwargs):
             return _LocalClient(_ALLOWED_URL, alias=alias).search(query, **kwargs)
 
+        @staticmethod
+        def search_ranked(query: str, *, alias: str, **kwargs):
+            return _LocalClient(_ALLOWED_URL, alias=alias).search_ranked(query, **kwargs)
+
     return _Backend()

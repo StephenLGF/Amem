@@ -214,6 +214,47 @@ class IndexServiceTests(unittest.TestCase):
         self.assertEqual((item["source"], item["quote"], item["retrieval"]),
                          (source, "断线恢复沿用原游标。", "elasticsearch"))
 
+    def test_agent_search_ranks_strict_tiers_and_checks_source_bindings(self) -> None:
+        keyword = self.add_fact("kw", quote="新的方案按当前配置执行。", summary="按当前配置执行", tags="断线恢复")
+        summary = self.add_fact("summary", quote="不清空缓存，沿用已记录的游标。",
+                                summary="断线恢复不清空缓存", tags="cache")
+        fragment = self.add_fact("quote", summary="保留游标", tags="cache")
+        summary_second = self.add_fact("summary-second", quote="恢复时从检查点继续。", summary="断线恢复从检查点继续")
+        other = self.add_fact("wrong-project", project="elsewhere", tags="断线恢复")
+        stale = self.add_fact("stale-source", tags="断线恢复")
+        self.sync_evidence()
+        docs = {r["path"]: r for r in self.documents()}
+        def hit(path, field, score):
+            return dict(docs[path], match_field=field, es_score=score)
+        batch = [hit(fragment, "fragment", 999), hit(summary, "summary", 6),
+                 hit(keyword, "keyword", 0.2), hit(summary_second, "summary", 9),
+                 hit(other, "keyword", 900), hit(stale, "keyword", 99),
+                 dict(hit(fragment, "keyword", 500), tags=["断线恢复"]),
+                 dict(hit(keyword, "keyword", 500), source_day="2026-01-02")]
+        with knowledge._index(self.repo) as db:
+            db.execute("UPDATE source SET fingerprint=? WHERE path=?", ("a" * 64, stale))
+        with (patch("amem.elastic.enabled", return_value=True),
+              patch("amem.elastic.search_ranked", return_value=batch) as lookup,
+              patch("amem.evidence._read_source", side_effect=AssertionError("hot path read original"))):
+            result = store.search_memory(query="断线恢复", workspace="demo", scope="memory",
+                                         source_day="2026-01-01", ranked=True, memory_repo=self.repo)
+        self.assertEqual([r["source"] for r in result["entries"]], [keyword, summary_second, summary, fragment])
+        self.assertEqual([r["match_field"] for r in result["entries"]], ["keyword", "summary", "summary", "fragment"])
+        self.assertEqual(lookup.call_args.kwargs["source_day"], "2026-01-01")
+        self.assertEqual(result["entries"][0]["quote"], docs[keyword]["quote"])
+        wrong = store.search_memory(query="断线恢复", source_day="2026-01-02", ranked=True, memory_repo=self.repo)
+        self.assertEqual(wrong["count"], 0)
+        with self.assertRaisesRegex(ValueError, "有效日期"):
+            store.search_memory(query="断线恢复", source_day="2026-02-30", ranked=True, memory_repo=self.repo)
+        with self.assertRaisesRegex(ValueError, "日期过滤"):
+            store.search_memory(query="断线恢复", source_day="2026-01-01", scope="history",
+                                ranked=True, memory_repo=self.repo)
+        fallback = store.search_memory(query="断线恢复", workspace="demo", source_day="2026-01-01",
+                                       ranked=True, memory_repo=self.repo)
+        self.assertEqual(fallback["entries"][0]["source"], keyword)
+        self.assertEqual(fallback["entries"][0]["retrieval"], "local_evidence")
+        self.assertNotIn(stale, [r["source"] for r in fallback["entries"]])
+
     def test_fragment_date_matches_seal_and_scoped_filter(self) -> None:
         source = self.add_fact("dated-fragment")
         self.sync_evidence()
