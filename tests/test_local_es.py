@@ -169,7 +169,7 @@ class PersistentLocalElasticTests(unittest.TestCase):
             requests.append((route, method))
             if route == "/_alias/" + alias:
                 if not index:
-                    raise HTTPError(request.full_url, 404, "missing", {}, None)
+                    raise HTTPError(request.full_url, 404, "missing", {}, io.BytesIO(b"{}"))
                 return FakeResponse({index[0]: {"aliases": {alias: {}}}})
             if route == "/_aliases":
                 actions = json.loads(request.data)["actions"]
@@ -212,7 +212,7 @@ class PersistentLocalElasticTests(unittest.TestCase):
         relative = self.seed()
         index_service._prepare_documents(self.repo, seal=True)
         def deny(request, **_):
-            raise HTTPError(request.full_url, 401, self.key, {}, None)
+            raise HTTPError(request.full_url, 401, self.key, {}, io.BytesIO(b"{}"))
         self.transport.side_effect = deny
         self.assertEqual(index_service.search_formal(self.repo, "断线恢复")[0]["source"], relative)
         with self.assertRaises(elastic.ElasticError) as failure:
