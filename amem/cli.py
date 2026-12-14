@@ -167,8 +167,9 @@ Agent 日常写入请优先使用：amem submit --file - （kind=learn，带 evi
   amem index sync [--memory-repo DIR] [--json]
   amem index status [--memory-repo DIR] [--json]
 
-设置 AMEM_ES_URL 启用同机 Elasticsearch；未设置则只使用本地证据。
-检索仅从 ES 获取候选 ID，本地核对项目、标签和原文后返回。
+设置 AMEM_ES_URL 启用同机 Elasticsearch，显式留空可停用。
+仅默认记忆库在未设置 AMEM_ES_URL 时读取私有本机 ES 配置；其它记忆库默认关闭。
+检索返回经 SQLite 片段哈希、来源状态、项目和标签核对的索引引文。
 """,
     "exam": """amem exam - 候选知识独立考试、显式晋级与复考
 

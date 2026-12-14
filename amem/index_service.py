@@ -31,6 +31,10 @@ def _module(name: str):
     return importlib.import_module(f"amem.{name}")
 
 
+def _elastic_for_repo(repo: Path):
+    return _module("local_es").for_repo(repo, _module("elastic"))
+
+
 def _vault_alias(repo: Path) -> str:
     """Separate index lifecycles without including the local vault path on the wire."""
     identity = hashlib.sha256(str(repo.resolve()).encode("utf-8")).hexdigest()
@@ -198,7 +202,7 @@ def search_indexed(repo: Path | str, query: str, *, project: str = "",
     if not exact or not limit or not (repo / ".amem" / "knowledge.sqlite3").is_file():
         return []
     try:
-        elastic = _module("elastic")
+        elastic = _elastic_for_repo(repo)
         if not elastic.enabled():
             return []
         budget = min(_MAX_CANDIDATE_IDS, limit * 3)
@@ -294,7 +298,7 @@ def _prepare_documents(repo: Path, *, seal: bool = False) -> tuple[dict[str, Any
 def rebuild(repo: Path | str) -> dict[str, Any]:
     """Backfill local evidence and explicitly rebuild the optional remote index."""
     repo = Path(repo).resolve()
-    elastic = _module("elastic")
+    elastic = _elastic_for_repo(repo)
     enabled = bool(elastic.enabled())
     synced, documents = _prepare_documents(repo, seal=enabled)
     if enabled:
@@ -308,7 +312,7 @@ def rebuild(repo: Path | str) -> dict[str, Any]:
 def sync(repo: Path | str) -> dict[str, Any]:
     """Backfill local evidence and explicitly synchronize the remote index."""
     repo = Path(repo).resolve()
-    elastic = _module("elastic")
+    elastic = _elastic_for_repo(repo)
     enabled = bool(elastic.enabled())
     synced, documents = _prepare_documents(repo, seal=enabled)
     if enabled:
@@ -328,7 +332,7 @@ def status(repo: Path | str) -> dict[str, Any]:
     except (OSError, RuntimeError, ValueError, sqlite3.Error, ImportError):
         documents = []
     try:
-        enabled = bool(_module("elastic").enabled())
+        enabled = bool(_elastic_for_repo(repo).enabled())
     except Exception:  # noqa: BLE001 - a broken optional backend has a readable status
         enabled = False
     projects: dict[str, int] = {}
@@ -339,6 +343,6 @@ def status(repo: Path | str) -> dict[str, Any]:
         projects[project] = projects.get(project, 0) + 1
         dimensions[dimension] = dimensions.get(dimension, 0) + 1
     return {
-        "enabled": enabled, "documents": len(documents), "projects": projects,
-        "document_dimensions": dimensions,
+        "enabled": enabled, "alias": _vault_alias(repo) if enabled else None,
+        "documents": len(documents), "projects": projects, "document_dimensions": dimensions,
     }
