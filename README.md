@@ -1,10 +1,11 @@
 # AMem 本地记忆
 
-日常只需记住三个入口：**问用 `ask`，交结构化记录用 `submit`，交原始文件用 `ingest`。**
+Agent 给当前任务找资料，默认用 **`amem search`**；需要跨来源归纳并生成带引用的回答时，再用 `amem ask --llm`。
 
 | 我要做什么 | 用哪个入口 |
 | --- | --- |
-| 问一个记忆问题 | `amem ask "问题" --project 项目`；MCP 用 `memory_query` |
+| 按关键词查共享记忆（Agent 默认入口） | `amem search "关键词" --scope memory --workspace 项目 --limit 5 --json`；MCP 用 `memory_search` |
+| 根据多条证据生成带引用的回答 | `amem ask "问题" --project 项目 --llm`；MCP 用 `memory_query` |
 | 提交一条可独立理解的记录 | `amem submit --file 记录.json`，格式见 `amem submit --help` |
 | 交一份尚未提炼的本地文件 | `amem ingest 文件 --project 项目 --agent 来源` |
 
@@ -28,6 +29,20 @@ amem --help
 amem setup
 amem setup --help
 ```
+
+## Agent 先检索，再回答
+
+`amem search` 不调用 LLM，也不需要配置模型。把当前任务转成辨识度高的短词或短语，例如模块名、行为、错误码；不要把整句自然语言直接当关键词。知道项目时，加 `--workspace` 限定范围。
+
+```sh
+amem search "检索回退" --scope memory --workspace memory-cli --limit 5 --json
+```
+
+- 先看 `entries[].entry`（摘要或摘录），引用前核对 `source` 和存在时的 `quote`。对索引结果，`retrieval: "elasticsearch"` 表示来自 ES；不要把搜索命中本身当作已认证或已过考。
+- `--scope memory` 适合先查知识；要查归档原文，改用 `--scope history`。零命中先换词或调整范围；确实需要理解长问句、跨多条证据总结或出日报，再用 `amem ask --llm`。
+- 临时或敏感查询传 `--no-history`，不记录检索词。
+
+**2.0 的排序目标**是关键词命中优先，其次摘要命中，最后原文片段命中。当前 `search` 的正式 ES 路径仍要求原文片段支持检索词，关键词或摘要单独命中可能不会返回；三层排序和未认证片段接入尚未启用。临时索引中的验证结果不代表安装版已支持。
 
 ## 内测快速上手（给来源 Agent）
 
@@ -108,7 +123,7 @@ amem ask "需求规定何时刷新？" --project demo-project --no-llm --doc "${
 }
 ```
 
-读用 `memory_query`，例如传 `{"query":"测试计划如何刷新？","project":"demo-project","use_model":false}`；仅在必要时额外传已授权的 `repo` 或 `document`，不要授权父目录、整站或通配 URL。多个 Git 根按系统路径分隔符连接，多个文档 URL 用空白分隔。结构化提交用 `memory_submit`，参数与 CLI JSON 同一套。MCP 不替代 Git 路径权限和文档客户端的授权。
+按关键词检索优先用 `memory_search`，参数例：`{"query":"检索回退","scope":"memory","workspace":"memory-cli","limit":5}`，不调用模型。需要综合回答时用 `memory_query`，例如 `{"query":"为什么需要检索回退？","project":"memory-cli","use_model":true}`；仅在必要时额外传已授权的 `repo` 或 `document`，不要授权父目录、整站或通配 URL。多个 Git 根按系统路径分隔符连接，多个文档 URL 用空白分隔。结构化提交用 `memory_submit`，参数与 CLI JSON 同一套。MCP 不替代 Git 路径权限和文档客户端的授权。
 
 ## 提交和归档
 
