@@ -28,6 +28,56 @@ CREATE TABLE IF NOT EXISTS prepared_candidate (
 )
 """
 
+# Created only by the explicit local publication entry point. The guard prevents
+# the older conflict-decision API from turning an exam-bound proposal directly
+# into a formal fact. It deliberately does not alter the direct extractor, whose
+# source is still pending when it inserts its facts.
+PUBLICATION_SCHEMA = """
+CREATE TABLE IF NOT EXISTS candidate_publication (
+    candidate_id TEXT PRIMARY KEY,
+    fact_id INTEGER NOT NULL,
+    receipt_id INTEGER NOT NULL,
+    source_path TEXT NOT NULL,
+    project TEXT NOT NULL,
+    content_sha256 TEXT NOT NULL,
+    source_fingerprint TEXT NOT NULL,
+    rules_version TEXT NOT NULL,
+    fact_sha256 TEXT NOT NULL,
+    note_path TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('published','revoked')),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS candidate_publication_active_fact
+ON candidate_publication(fact_id) WHERE state='published';
+CREATE TABLE IF NOT EXISTS candidate_publication_audit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    candidate_id TEXT NOT NULL,
+    fact_id INTEGER NOT NULL,
+    receipt_id INTEGER NOT NULL,
+    action TEXT NOT NULL CHECK(action IN ('promoted','revoked')),
+    reason TEXT NOT NULL,
+    note_path TEXT NOT NULL,
+    audit_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS candidate_publication_audit_candidate
+ON candidate_publication_audit(candidate_id,id DESC);
+CREATE TRIGGER IF NOT EXISTS prepared_candidate_exam_fact_guard
+BEFORE INSERT ON fact
+WHEN EXISTS (
+    SELECT 1 FROM prepared_candidate AS c
+    JOIN source AS s ON s.path=NEW.path
+    WHERE c.origin='distill' AND c.source_path=NEW.path
+      AND c.fingerprint=s.fingerprint AND c.project=s.project
+      AND c.summary=NEW.summary AND c.status NOT IN ('promoted','admitted')
+      AND s.state IN ('awaiting_exam','extracted')
+)
+BEGIN
+    SELECT RAISE(ABORT, 'candidate_exam_required');
+END;
+"""
+
 
 def ensure_schema(db: sqlite3.Connection) -> None:
     db.execute(SCHEMA)
@@ -35,6 +85,12 @@ def ensure_schema(db: sqlite3.Connection) -> None:
         "CREATE INDEX IF NOT EXISTS prepared_source "
         "ON prepared_candidate(source_path,fingerprint,project,status)"
     )
+
+
+def ensure_publication_schema(db: sqlite3.Connection) -> None:
+    """Install controlled-publication state without changing normal staging."""
+    ensure_schema(db)
+    db.executescript(PUBLICATION_SCHEMA)
 
 
 def _json(data) -> str:

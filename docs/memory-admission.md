@@ -14,4 +14,8 @@
 
 `amem ask` 和 MCP `memory_query` 先查正式证据。正式证据没有匹配结果时，可以返回标为 **未过考 · 预备库参考** 的本地候选。查询只读，不晋级；没有可靠证据就说没有。
 
-直接记录可观察的事实，不等于用它证明一般规律。预备知识需经过独立考试验收；目前没有可用于晋级的端到端入口。[检索评测](scheduling.md) 检查的是检索，不是晋级审批。原有受控维护命令仍保留；不要手改受管 Markdown 或绕过写入锁。
+直接记录可观察的事实，不等于用它证明一般规律。预备知识需经过独立考试验收；现由本机审核者使用 `amem exam` 完成受控验收，不再是没有考试入口的状态。`amem ingest` 只登记原文，`amem distill` 默认 `staged`，`amem exam run` 只追加考试回执，`ask` / `memory_query` 只读，均不自动晋级。只有显式 `amem exam promote 候选ID`（或明确选择 `exam batch --auto-promote`）才会在事务内复验最新有效回执、当前原文、项目、指纹、证据、冲突及路径安全后尝试晋级。
+
+用 `amem exam list` 找候选和状态原因，用 `amem exam show 候选ID` 核对回执及审计，用 `amem exam recheck 候选ID` 重新考试。明确失败或原文变化只撤回该候选绑定的事实；临时模型故障标记 `pending_review`，不冒充通过也不撤回既有事实。`exam batch` 默认限量且不晋级；按期复考须逐项 `--every` 登记，维护复考默认关闭，不自动扫描旧历史。`learn`、`remember`、推断性结构化提交及 `tasks/` / `evals/` 工作材料等来源仍需人工复核，不能借考试入口直接晋级。
+
+具体操作、三次模型调用成本、隔离临时试验、回退命令、人工边界及尚未实机联通项见[跨 Agent 隔离验收与候选考试内测说明](candidate-exam.md)。[检索评测](scheduling.md) 检查的是检索，不是晋级审批；不要手改受管 Markdown、直接改 SQLite 或绕过写入锁。

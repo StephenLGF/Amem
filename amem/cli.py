@@ -154,6 +154,28 @@ Agent 日常写入请优先使用：amem submit --file - （kind=learn，带 evi
 用法：
   amem distill [--limit N] [--project 项目] [--status] [--memory-repo DIR] [--json]
 """,
+    "exam": """amem exam - 候选知识独立考试、显式晋级与复考
+
+用法：
+  amem exam list [--project 项目] [--status 状态] [--include-promoted] [--limit N]
+                 [--memory-repo DIR] [--json]
+  amem exam run ID [--project 项目] [--memory-repo DIR] [--json]
+  amem exam show ID [--memory-repo DIR] [--json]
+  amem exam promote ID [--project 项目] [--operator 名称] [--memory-repo DIR] [--json]
+  amem exam recheck ID [--project 项目] [--every SECONDS | --no-schedule]
+                       [--memory-repo DIR] [--json]
+  amem exam batch [--project 项目] [--limit 1-30] [--auto-promote]
+                  [--memory-repo DIR] [--json]
+  amem exam batch --due-only [--project 项目] [--limit 1-30] [--memory-repo DIR] [--json]
+
+说明：
+  - run / batch 默认只考试并追加回执，绝不自动晋级；promote 仍在事务内复验最新有效通过回执。
+  - batch --auto-promote 只处理本轮新通过且仍有效的候选；冲突、原文变化和安全校验失败均拒绝。
+  - recheck 重新读取原文并独立三阶段复考；明确失败或原文变更仅撤回绑定事实，暂时模型失败标待复核。
+  - recheck --every 逐项开启按期复考；batch --due-only 只做到期计划，不自动扫旧历史、不自动晋级。
+  - 定时维护还需 AMEM_CANDIDATE_RECHECK=1 才执行到期复考，AMEM_CANDIDATE_RECHECK_LIMIT 限量，默认关闭。
+  - 考试失败、晋级拒绝、复考待复核或批量存在失败时退出码为 1；参数错误为 2。
+""",
     "ask": """amem ask - 默认由模型理解提问并给出带引用的回答；--no-llm 只看本地证据。
 
 用法：
@@ -881,6 +903,12 @@ def _run_conflicts(argv: list[str]) -> int:
     return conflicts_cli(argv)
 
 
+def _run_exam(argv: list[str]) -> int:
+    from amem.exam_cli import main as exam_main
+
+    return exam_main(argv)
+
+
 def _run_lock(argv: list[str]) -> int:
     from amem.lock import main as lock_main
 
@@ -914,6 +942,7 @@ _COMMAND_GROUPS: tuple[tuple[str, tuple[Command, ...]], ...] = (
         (
             Command("status", "只读查看归档、待提炼和整理状态", _cmd_status),
             Command("distill", "处理待提炼队列，只产出待考试候选", _run_knowledge("distill")),
+            Command("exam", "list/run/show/promote/recheck/batch 管理候选考试与受控晋级", _run_exam),
             Command("conflicts", "list / show 编号 / resolve 编号 old|new|both 查看或裁决知识冲突", _run_conflicts),
         ),
     ),

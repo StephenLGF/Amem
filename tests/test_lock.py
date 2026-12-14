@@ -85,6 +85,7 @@ class LockRepoTests(unittest.TestCase):
             status="done",
             agent="test",
             key=key,
+            date="2026-12-14",
             memory_repo=self.repo,
         )
 

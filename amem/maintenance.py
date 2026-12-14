@@ -210,6 +210,32 @@ def run_ingest_only(repo: Path, *, limit: int, completion=None, use_tb=False) ->
             "errors": [{"error": "distill_failed"} for _ in result.get("errors", [])]}
 
 
+def run_scheduled_rechecks(repo: Path, *, enabled: bool = False, limit: int = 3,
+                           completion=None, now=None) -> dict:
+    """Optional candidate maintenance; disabled calls do not access the Vault."""
+    from amem.candidate_recheck import run_due_rechecks
+
+    return run_due_rechecks(
+        repo, enabled=enabled, limit=limit, completion=completion, now=now,
+    )
+
+
+def _scheduled_rechecks_enabled() -> bool:
+    return os.environ.get("AMEM_CANDIDATE_RECHECK", "0").strip().casefold() in {
+        "1", "true", "yes", "on",
+    }
+
+
+def _scheduled_recheck_limit() -> int:
+    from amem.candidate_recheck import DEFAULT_BATCH_LIMIT, MAX_BATCH_LIMIT
+
+    try:
+        value = int(os.environ.get("AMEM_CANDIDATE_RECHECK_LIMIT", str(DEFAULT_BATCH_LIMIT)))
+    except ValueError:
+        return DEFAULT_BATCH_LIMIT
+    return value if 1 <= value <= MAX_BATCH_LIMIT else DEFAULT_BATCH_LIMIT
+
+
 def main() -> None:
     cache = Path.home() / "Library" / "Application Support" / "amem"
     cache.mkdir(parents=True, exist_ok=True)
@@ -218,8 +244,18 @@ def main() -> None:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return
-        summary = run_ingest_only(resolve_memory_repo(), limit=backlog.load_config().daily_max_per_run,
+        repo = resolve_memory_repo()
+        summary = run_ingest_only(repo, limit=backlog.load_config().daily_max_per_run,
                                   use_tb=os.environ.get("AMEM_DISTILL_BACKEND") == "tb")
+        if _scheduled_rechecks_enabled():
+            rechecks = run_scheduled_rechecks(
+                repo, enabled=True, limit=_scheduled_recheck_limit(),
+            )
+            summary["candidate_rechecks"] = rechecks
+            if not rechecks["ok"]:
+                summary["errors"].append({
+                    "source": "candidate_recheck", "error": rechecks["reason"],
+                })
         summary["completed_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
         atomic_write_text(cache / "knowledge-maintenance.json",
                           json.dumps(summary, ensure_ascii=False, indent=2) + "\n")

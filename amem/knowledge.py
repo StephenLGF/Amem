@@ -1672,19 +1672,29 @@ def find_knowledge(repo: Path, keywords: str, project: str, limit: int, *, read_
 
 
 def _daily_question_date(query: str) -> date | None:
-    match = re.fullmatch(
-        r"(?:请问\s*)?(?:我\s*)?(今天|昨天|前天|\d{4}-\d{2}-\d{2})\s*"
-        r"(?:(?:我\s*)?(?:都\s*)?(?:做了|看了|学会了|完成了|交付了)(?:什么|哪些|些什么)(?:事|工作|东西)?"
-        r"|(?:有)?(?:什么|哪些)(?:工作|进展|产出|交付物)|(?:工作)?日报)?[？?。！!\s]*",
-        query.strip(),
+    # Keep the fast path narrow: date mention alone inside a technical query
+    # must not replace ordinary project/keyword search.
+    raw = query.strip()
+    english = re.fullmatch(
+        r"(today|yesterday)(?:['’]s)?(?:\s+(?:daily\s+)?report)?[？?。！!\s]*", raw, re.I,
     )
-    if not match:
+    chinese = re.fullmatch(
+        r"(?:(?:请问|我是问)\s*)?(?:我\s*)?"
+        r"(今天|今日|昨天|昨日|前天|[0-9]{4}-[0-9]{2}-[0-9]{2}|[0-9]{4}年[0-9]{1,2}月[0-9]{1,2}日)\s*"
+        r"(?:(?:我\s*)?(?:都\s*)?(?:做了|看了|学会了|完成了|交付了)(?:什么|哪些|些什么)(?:事|工作|东西)?"
+        r"|(?:有)?(?:什么|哪些)(?:工作|进展|产出|交付物)|(?:的\s*)?(?:工作)?日报)?[？?。！!\s]*",
+        raw,
+    )
+    if not (english or chinese):
         return None
-    day = match[1]
-    offsets = {"今天": 0, "昨天": 1, "前天": 2}
+    day = (english or chinese)[1].casefold()
+    offsets = {"今天": 0, "今日": 0, "today": 0, "昨天": 1, "昨日": 1, "yesterday": 1, "前天": 2}
     if day in offsets:
         return datetime.now().astimezone().date() - timedelta(days=offsets[day])
     try:
+        chinese_day = re.fullmatch(r"([0-9]{4})年([0-9]{1,2})月([0-9]{1,2})日", day)
+        if chinese_day:
+            return date(*map(int, chinese_day.groups()))
         return date.fromisoformat(day)
     except ValueError:
         return None
