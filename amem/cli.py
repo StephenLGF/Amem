@@ -116,7 +116,9 @@ Agent 日常写入请优先使用：amem submit --file - （kind=learn，带 evi
 
 用法：
   amem search [关键词] [--scope all|docs|memory|daily|sessions|history|tasks] [--workspace 项目]
-              [--tag 标签 ...] [--limit N] [--json]
+              [--tag 标签 ...] [--limit N] [--no-history] [--json]
+  amem search history [--project 项目] [--limit N] [--json]
+  amem search -- history  # 检索字面关键词 history，不列历史
 
   --tag 可重复或用逗号分隔，多个标签取 AND；标签模式仅查本地复核后的正式知识。
 """,
@@ -465,6 +467,7 @@ def _cmd_knowledge(command: str, argv: list[str]) -> int:
         model.add_argument("--llm", action="store_true", help="强制让模型理解提问并作答")
         model.add_argument("--no-llm", action="store_true", help="只做本地检索与摘要，不调用模型")
         parser.add_argument("--keywords", default="")
+        parser.add_argument("--no-history", action="store_true", help="不记录本次查询")
         source = parser.add_mutually_exclusive_group()
         source.add_argument("--repo", default="", help="库内缺证时只读本地 Git 根目录中的代码")
         source.add_argument("--doc", default="", help="库内缺证时只读指定的一篇需求或设计文档")
@@ -484,6 +487,11 @@ def _cmd_knowledge(command: str, argv: list[str]) -> int:
                         prefer_local_daily=not args.llm, auto_acquire=False,
                         code_repo=args.repo, document=args.doc, user_supplied_source=True,
                         tags=args.tags)
+        from amem.query_history import record
+
+        evidence = result.get("evidence")
+        record(repo, command="ask", query=args.query, project=args.project,
+               hits=len(evidence) if isinstance(evidence, list) else 0, disabled=args.no_history)
     print(json.dumps(result, ensure_ascii=False, indent=None if args.json else 2))
     return 0
 
@@ -673,6 +681,29 @@ def _cmd_promote(argv: list[str]) -> int:
 
 
 def _cmd_search(argv: list[str]) -> int:
+    from amem.query_history import list_history, record
+    from amem.store import resolve_memory_repo
+
+    if argv[:1] == ["history"]:
+        p = argparse.ArgumentParser(prog="amem search history", description="只读查看本机的检索记录")
+        p.add_argument("--limit", type=int, default=15)
+        p.add_argument("--project", default="")
+        p.add_argument("--memory-repo")
+        p.add_argument("--json", action="store_true")
+        args = p.parse_args(argv[1:])
+        result = list_history(resolve_memory_repo(args.memory_repo), project=args.project, limit=args.limit)
+        if args.json:
+            print(json.dumps(result, ensure_ascii=False))
+        else:
+            for row in result["entries"]:
+                print(f'{row["recorded_at"]} [{row["command"]}/{row["scope"]}] '
+                      f'{row["project"] or "-"} · {row["hits"]} 条 · {row["query"]}')
+            if not result["available"]:
+                print("检索历史不可用；没有修改记录。")
+            elif not result["entries"]:
+                print("暂无检索历史。")
+        return 0
+
     p = argparse.ArgumentParser(prog="amem search")
     p.add_argument("query", nargs="*")
     p.add_argument("--scope", default="all", choices=("all", "docs", "memory", "daily", "sessions", "history", "tasks"))
@@ -681,6 +712,7 @@ def _cmd_search(argv: list[str]) -> int:
                    help="正式知识标签；可重复或逗号分隔，多标签取 AND")
     p.add_argument("--limit", type=int, default=15)
     p.add_argument("--memory-repo")
+    p.add_argument("--no-history", action="store_true", help="不记录本次查询")
     p.add_argument("--json", action="store_true")
     a = p.parse_args(argv)
     res = search_memory(
@@ -691,6 +723,8 @@ def _cmd_search(argv: list[str]) -> int:
         memory_repo=a.memory_repo,
         tags=a.tags,
     )
+    record(res["memory_repo"], command="search", query=" ".join(a.query), project=a.workspace,
+           scope=res["scope"], hits=res["count"], disabled=a.no_history)
     if a.json:
         print(json.dumps(res, ensure_ascii=False))
     else:

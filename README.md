@@ -133,6 +133,19 @@ amem exam recheck 候选ID --project demo-project --json
 所有 `exam` 命令支持 `--memory-repo` 和 `--json`，失败有状态原因和非零退出码。`batch` 默认限量且不晋级；按期复考须逐项 `--every` 登记，维护复考默认关闭。MCP 提交和查询不会自行晋级，`learn`、`remember`、推断性提交及工作材料仍需人工复核。隔离试验、模型成本、回退命令和未实机联通项见[跨 Agent 隔离验收与候选考试内测说明](docs/candidate-exam.md)。
 
 
+## 检索历史（只在本机）
+
+```sh
+amem search history --limit 20
+amem search history --project demo-project --limit 20 --json
+amem search -- history
+amem ask "一次性问题" --no-llm --no-history
+```
+
+从这一版开始，顶层 CLI `amem search` 和 `amem ask` 会记录成功执行的非空查询，含零命中。历史按 Vault 分开，只留最近 500 条，存放在本机用户私有状态目录而不进入 Vault/Git。记录只包含脱敏限长的查询、时间、项目短名、范围和命中数；明显包含路径或链接的查询整体隐藏。不保存答案、引文、命中文件路径或其他工具参数。MCP、交互式 `chat`、内部检索轮次和此前的查询不记录。
+
+`amem search history` 只读，不运行检索或模型，也不为自身新增记录。可按项目显式导出 JSON 供后续整理提示词；历史不是正式知识，不会自动进索引或被送给模型。敏感查询请传 `--no-history`；设置 `AMEM_NO_SEARCH_HISTORY=1` 可停止后续记录，已有记录仍可查看。
+
 ## 定时提炼和固定检索回归
 
 - 定时提炼只消费 `amem ingest` 等已登记在 `sessions/inputs/` 内的待处理来源，跨天仍待处理的会继续；已处理记录不会再次被同一定时任务提炼。已配置的 TB 后端负责提炼，结果进预备库，不自动入正式知识。无合格待处理输入时不发起 TB 工作。
