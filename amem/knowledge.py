@@ -31,6 +31,13 @@ CREATE TABLE IF NOT EXISTS source (
     state TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,
     next_offset INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS distill_completion (
+    source_id TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    lane TEXT NOT NULL,
+    finished_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (source_id, fingerprint, lane)
+);
 CREATE TABLE IF NOT EXISTS maintenance_history (
     day TEXT PRIMARY KEY
 );
@@ -1259,6 +1266,18 @@ def _publish_mode() -> str:
     return mode if mode in {"staged", "direct"} else "staged"
 
 
+def _record_distill_completion(db, repo, row):
+    """Record one completed baseline run per stable source revision."""
+    from amem.source_id import source_id
+
+    ident = source_id(repo, row["path"])
+    if ident:
+        db.execute(
+            "INSERT OR IGNORE INTO distill_completion(source_id,fingerprint,lane) VALUES(?,?,?)",
+            (ident, row["fingerprint"], "baseline:v1"),
+        )
+
+
 def _commit_source_chunk(repo: Path, row: sqlite3.Row, facts: list[dict], *,
                          offset: int, next_offset: int, done: bool,
                          publish_mode: str | None = None) -> list[dict] | None:
@@ -1311,6 +1330,8 @@ def _commit_source_chunk(repo: Path, row: sqlite3.Row, facts: list[dict], *,
             # 在此拒绝会把新知识静默丢掉且不记原因。
             if not working:
                 _render_facts(db, repo, row["path"])
+            if done:
+                _record_distill_completion(db, repo, row)
             return stored or staged
         current = db.execute(
             "SELECT fingerprint,state,next_offset,project FROM source WHERE path=?", (row["path"],),
@@ -1343,8 +1364,10 @@ def _commit_source_chunk(repo: Path, row: sqlite3.Row, facts: list[dict], *,
         if changed != 1:
             db.rollback()
             return None
-        if done and conflicts is not None:
-            conflicts.end_refresh(db, row)
+        if done:
+            if conflicts is not None:
+                conflicts.end_refresh(db, row)
+            _record_distill_completion(db, repo, row)
         return staged
 
 
@@ -1629,18 +1652,19 @@ def claim_daily_history_attempt(repo: Path, day: str) -> bool:
 
 
 def pending_source_page(repo: Path, *, project: str = "", source_day: str = "",
-                        limit: int = 20, offset: int = 0) -> dict:
-    """Read registered queue metadata plus bounded native IDs from archive headers."""
+                        limit: int = 20, offset: int = 0, pending_only: bool = True) -> dict:
+    """Read registered sources and per-source completed runs without changing either."""
     from amem.source_id import source_id
     if type(limit) is not int or not 1 <= limit <= 100:
         raise ValueError("limit 必须在 1–100 之间")
     if type(offset) is not int or not 0 <= offset <= 2**63 - 1:
         raise ValueError("offset 必须是非负整数")
-    result = {"total": 0, "count": 0, "limit": limit, "offset": offset,
+    result = {"total": 0, "source_total": 0, "pending": 0, "count": 0,
+              "limit": limit, "offset": offset, "pending_only": pending_only,
               "has_more": False, "sources": []}
     if not (repo / ".amem" / "knowledge.sqlite3").is_file():
         return result
-    clauses = ["state='pending'"]
+    clauses = []
     parameters = []
     if project:
         clauses.append("project=?")
@@ -1648,19 +1672,38 @@ def pending_source_page(repo: Path, *, project: str = "", source_day: str = "",
     if source_day:
         clauses.append("source_day=?")
         parameters.append(source_day)
-    where = " WHERE " + " AND ".join(clauses)
+    where = " WHERE " + " AND ".join(clauses) if clauses else ""
+    if pending_only:
+        window = " WHERE " + " AND ".join([*clauses, "state='pending'"])
+    else:
+        window = where
     with _read_index(repo) as db:
         db.execute("BEGIN")
         if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='source'").fetchone():
             return result
-        total = db.execute("SELECT COUNT(*) FROM source" + where, parameters).fetchone()[0]
+        total, pending = db.execute(
+            "SELECT COUNT(*), COUNT(CASE WHEN state='pending' THEN 1 END) FROM source"+where, parameters,
+        ).fetchone()
         rows = db.execute(
-            "SELECT path,project,source_day,state,attempts,next_offset FROM source" + where
+            "SELECT path,project,source_day,state,attempts,next_offset FROM source"+window
             + " ORDER BY source_day DESC,path LIMIT ? OFFSET ?",
             (*parameters, limit, offset),
         ).fetchall()
-    return {**result, "total": total, "count": len(rows), "has_more": offset + len(rows) < total,
-            "sources": [dict(row, source_id=source_id(repo, row["path"])) for row in rows]}
+        items = [dict(row, source_id=source_id(repo, row["path"])) for row in rows]
+        counts = {}
+        ids = list(dict.fromkeys(row["source_id"] for row in items if row["source_id"]))
+        if ids and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='distill_completion'").fetchone():
+            slots = ",".join("?" for _ in ids)
+            counts = dict(db.execute(
+                f"SELECT source_id,COUNT(*) FROM distill_completion WHERE source_id IN ({slots}) GROUP BY source_id",
+                ids,
+            ))
+    for item in items:
+        item["distill_count"] = counts.get(item["source_id"], 0)
+        item["count_note"] = "verified_receipts_only"
+    matching = pending if pending_only else total
+    return {**result, "total": matching, "source_total": total, "pending": pending,
+            "count": len(items), "has_more": offset + len(items) < matching, "sources": items}
 
 
 def queue_status(repo: Path, project: str, limit: int) -> dict:

@@ -157,7 +157,7 @@ Agent 日常写入请优先使用：amem submit --file - （kind=learn，带 evi
     "distill": """amem distill - 将待提炼资料变成待考试候选；模型产物不直接写正式索引
 
 用法：
-  amem distill list [--project 项目] [--date YYYY-MM-DD] [--limit 20] [--offset 0] [--json]
+  amem distill list [--pending] [--project 项目] [--date YYYY-MM-DD] [--limit 20] [--offset 0] [--json]
   amem distill SOURCE_ID [--memory-repo DIR] [--json]
   amem distill [--limit N] [--project 项目] [--status] [--memory-repo DIR] [--json]
 """,
@@ -420,8 +420,9 @@ def _cmd_distill_list(argv: list[str]) -> int:
     from amem.knowledge import pending_source_page
     from amem.store import resolve_memory_repo
 
-    parser = argparse.ArgumentParser(prog="amem distill list", description="只读列出已登记的待提取资料")
+    parser = argparse.ArgumentParser(prog="amem distill list", description="只读列出已登记原文、队列状态及已记账的完成次数")
     parser.add_argument("--project", default="", help="精确项目名")
+    parser.add_argument("--pending", action="store_true", help="仅列当前待提炼来源")
     parser.add_argument("--date", default="", help="登记日期 YYYY-MM-DD")
     parser.add_argument("--limit", type=int, default=20, help="每页 1–100 项，默认 20")
     parser.add_argument("--offset", type=int, default=0, help="跳过前 N 项，默认 0")
@@ -432,15 +433,15 @@ def _cmd_distill_list(argv: list[str]) -> int:
         if args.date and date.fromisoformat(args.date).isoformat() != args.date:
             raise ValueError("--date 需要 YYYY-MM-DD")
         result = pending_source_page(resolve_memory_repo(args.memory_repo), project=args.project,
-                                     source_day=args.date, limit=args.limit, offset=args.offset)
+                                     source_day=args.date, limit=args.limit, offset=args.offset, pending_only=args.pending)
     except ValueError as exc:
         parser.error(str(exc))
     if args.json:
         print(json.dumps(result, ensure_ascii=False))
     else:
         for row in result["sources"]:
-            print(f"{row['source_day'] or '-'}  {row['project'] or '-'}  {row['source_id'] or '-'}  {row['path']}  attempts={row['attempts']}")
-        print(f"本页 {result['count']} 项，共 {result['total']} 项（offset={result['offset']}）；只读。")
+            print(f"{row['source_day'] or '-'}  {row['project'] or '-'}  {row['source_id'] or '-'}  {row['path']}  {row['state']}  提炼完成={row['distill_count']}  失败尝试={row['attempts']}")
+        print(f"原文 {result['source_total']} 份，待提炼 {result['pending']} 份；本页 {result['count']} 项（offset={result['offset']}）。次数仅统计已记账的完成回执。")
     return 0
 
 

@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from amem.cli import main
-from amem.knowledge import _index
+from amem.knowledge import _index, _commit_source_chunk, queue_sources
 from amem.source_id import source_id
 
 
@@ -69,3 +69,27 @@ class DistillSourceIdTest(unittest.TestCase):
         old = "history/dsh/2026-12-14-old.md"
         self.add(old)
         self.assertIsNone(self.run_cli("list")["sources"][0]["source_id"])
+
+
+    def test_list_does_not_shrink_and_counts_successful_distinct_revisions(self):
+        rel = "history/dsh/2026-12-14-abc.md"
+        self.add(rel, "session-abc")
+        first = self.run_cli("list")
+        self.assertEqual((first["total"], first["pending"], first["sources"][0]["distill_count"]), (1, 1, 0))
+        with _index(self.vault) as db:
+            row = db.execute("SELECT * FROM source WHERE path=?", (rel,)).fetchone()
+        _commit_source_chunk(self.vault, row, [], offset=0, next_offset=1, done=False, publish_mode="staged")
+        self.assertEqual(self.run_cli("list")["sources"][0]["distill_count"], 0)
+        _commit_source_chunk(self.vault, row, [], offset=1, next_offset=2, done=True, publish_mode="staged")
+        _commit_source_chunk(self.vault, row, [], offset=1, next_offset=2, done=True, publish_mode="staged")
+        mid = self.run_cli("list")
+        self.assertEqual((mid["total"], mid["pending"], mid["sources"][0]["distill_count"]), (1, 0, 1))
+        candidate = self.vault / rel
+        candidate.write_text(candidate.read_text() + "\nnew revision")
+        queue_sources(self.vault, [(candidate, "demo", "2026-12-14")])
+        with _index(self.vault) as db:
+            current = db.execute("SELECT * FROM source WHERE path=?", (rel,)).fetchone()
+        _commit_source_chunk(self.vault, current, [], offset=0, next_offset=8, done=True, publish_mode="staged")
+        end = self.run_cli("list")
+        self.assertEqual((end["total"], end["pending"], end["sources"][0]["distill_count"]), (1, 0, 2))
+        self.assertEqual(end["sources"][0]["source_id"], first["sources"][0]["source_id"])

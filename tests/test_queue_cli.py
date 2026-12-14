@@ -64,12 +64,15 @@ class QueueCliTest(unittest.TestCase):
         database = self.repo / ".amem" / "knowledge.sqlite3"
         before = database.read_bytes()
         files_before = set(self.repo.rglob("*"))
-        result = self.run_cli("distill", "list", "--project", "alpha", "--date", "2026-12-14",
+        result = self.run_cli("distill", "list", "--pending", "--project", "alpha", "--date", "2026-12-14",
                               "--limit", "1", "--offset", "1")
         self.assertEqual((result["total"], result["count"], result["has_more"]), (3, 1, True))
         self.assertEqual(result["sources"][0]["path"], "history/demo/second.md")
         self.assertEqual(result["sources"][0]["attempts"], 2)
         self.assertEqual(result["sources"][0]["next_offset"], 30)
+        self.assertEqual((result["source_total"], result["pending"]), (5, 3))
+        listing = self.run_cli("distill", "list", "--project", "alpha", "--date", "2026-12-14")
+        self.assertEqual((listing["total"], listing["source_total"], listing["pending"]), (5, 5, 3))
 
         first = self.run_cli("exam", "list", "--project", "alpha", "--limit", "1")
         second = self.run_cli("exam", "list", "--project", "alpha", "--limit", "1", "--offset", "1")
