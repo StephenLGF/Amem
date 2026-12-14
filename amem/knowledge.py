@@ -1838,10 +1838,11 @@ def search_memory_with_source_weights(**kwargs) -> dict:
     return {**response, "entries": entries, "count": len(entries)}
 
 
-def _search_evidence(repo: Path, terms: str, project: str, limit: int, scope: str = "all") -> list[dict]:
+def _search_evidence(repo: Path, terms: str, project: str, limit: int, scope: str = "all",
+                     tags=()) -> list[dict]:
     evidence = []
     raw = search_memory(query=terms, workspace=project, scope=scope, limit=limit,
-                        memory_repo=repo, evidence_only_docs=True)["entries"]
+                        memory_repo=repo, evidence_only_docs=True, tags=tags)["entries"]
     for row in raw:
         source = row.get("note_path") or row.get("source") or row.get("path")
         note = Path(source)
@@ -1876,14 +1877,21 @@ _SEARCH_INSTRUCTION = (
 )
 
 
-def _retrieve(repo: Path, action: dict, project: str, limit: int) -> list[dict]:
+def _retrieve(repo: Path, action: dict, project: str, limit: int, tags=()) -> list[dict]:
     tool = action.get("tool")
+    if tags and tool != "search":
+        return []
     if tool == "daily":
         day = date.fromisoformat(action["date"]).isoformat()
         return _daily_evidence(repo, day, compact=True)
     if tool == "search":
         terms = action["query"].strip()[:180]
-        return _search_evidence(repo, terms, project, min(limit, 3), action.get("scope", "all")) if terms else []
+        scope = action.get("scope", "all")
+        if tags and scope not in {"all", "memory"}:
+            return []
+        return _search_evidence(
+            repo, terms, project, min(limit, 3), scope, tags=tags,
+        ) if terms else []
     if tool == "read_note":
         source = action["path"]
         path = _vault_note(repo, source)
@@ -1963,7 +1971,7 @@ _INSUFFICIENT_ANSWER = re.compile(
 def _model_answer(query: str, repo: Path, project: str, keywords: str, limit: int,
                   live: list[dict], context: list[dict[str, str]], *,
                   allow_gap: bool = False, evidence_seed: list[dict] | None = None,
-                  save_hints: bool = False) -> dict:
+                  save_hints: bool = False, tags=()) -> dict:
     evidence = [dict(item, id=i) for i, item in enumerate(live, 1) if item.get("ok")]
     next_id = len(live) + 1
     for item in evidence_seed or []:
@@ -1984,8 +1992,9 @@ def _model_answer(query: str, repo: Path, project: str, keywords: str, limit: in
         try:
             reply = complete_json(instruction, {
                 "query": query, "local_date": datetime.now().astimezone().date().isoformat(),
-                "project": project, "keywords_hint": keywords, "recent_turns": context,
-                "searches": searches, "evidence": evidence, "retrieval_hints": hints,
+                "project": project, "keywords_hint": keywords, "tags_hint": list(tags),
+                "recent_turns": context, "searches": searches, "evidence": evidence,
+                "retrieval_hints": hints,
             })
         except ModelError as exc:
             raise ModelError(f"模型检索第 {step + 1} 轮 · {exc}") from exc
@@ -2032,7 +2041,7 @@ def _model_answer(query: str, repo: Path, project: str, keywords: str, limit: in
             if any(item["request"] == request for item in searches):
                 continue
             try:
-                rows = _retrieve(repo, request, project, limit)
+                rows = _retrieve(repo, request, project, limit, tags=tags)
             except (KeyError, OSError, TypeError, ValueError):
                 searches.append({"request": request, "error": "参数无效或资料无法读取"})
                 continue
@@ -2054,8 +2063,14 @@ def _model_answer(query: str, repo: Path, project: str, keywords: str, limit: in
 
 
 def _prepared_answer(repo: Path, query: str, keywords: str, project: str, limit: int,
-                     live: list[dict], errors: list[str]) -> dict | None:
-    """Local-only advisory response, after both formal scopes miss."""
+                     live: list[dict], errors: list[str], tags=()) -> dict | None:
+    """Local-only advisory response, after both formal scopes miss.
+
+    Prepared rows have no shared formal tag identity.  An explicit tag filter
+    therefore stays on formal evidence instead of leaking unexamined material.
+    """
+    if tags:
+        return None
     from amem.prepared_lookup import LABEL, find_prepared
 
     terms = keywords or query
@@ -2082,7 +2097,7 @@ def _prepared_answer(repo: Path, query: str, keywords: str, project: str, limit:
 
 
 def _fallback_answer(query: str, repo: Path, keywords: str, project: str, limit: int,
-                     live: list[dict], day: date | None, errors: list[str]) -> dict:
+                     live: list[dict], day: date | None, errors: list[str], tags=()) -> dict:
     terms = day.isoformat() if day else keywords or query
     if day:
         evidence = _daily_evidence(repo, terms)
@@ -2090,12 +2105,14 @@ def _fallback_answer(query: str, repo: Path, keywords: str, project: str, limit:
         evidence = []
         if not keywords:
             for hint in _load_hints(repo, query, project)[:2]:
-                evidence = _search_evidence(repo, hint["query"], project, limit, hint["scope"])
+                evidence = _search_evidence(
+                    repo, hint["query"], project, limit, hint["scope"], tags=tags,
+                )
                 if evidence:
                     terms = hint["query"]
                     break
         if not evidence:
-            evidence = _search_evidence(repo, terms, project, limit)
+            evidence = _search_evidence(repo, terms, project, limit, tags=tags)
     result = {"mode": "fallback", "keywords": terms, "live": live, "errors": errors}
     rows = evidence[:limit] + [item for item in live if item.get("ok")]
     result["evidence"] = [dict(item, id=i) for i, item in enumerate(rows, 1)]
@@ -2123,23 +2140,27 @@ def answer(query: str, *, repo: Path, keywords: str = "", project: str = "",
            limit: int = 8, use_model: bool = True, live: list[dict] | None = None,
            context: list[dict[str, str]] | None = None, prefer_local_daily: bool = False,
            auto_acquire: bool = False, code_repo: str = "", document: str = "",
-           user_supplied_source: bool = False) -> dict:
+           user_supplied_source: bool = False, tags=()) -> dict:
     """Answer from deposited material, with an optional scoped read on a gap.
 
     auto_acquire and live are inert compatibility arguments. A configured
     model may synthesize from the existing Vault. A scoped code/document
     read is only a local advisory, never sent to it or persisted as a fact.
+    Tags are applied to every retrieval made for ask/chat/MCP alike.
     """
+    from amem.index_service import normalize_tags
+
+    tags = normalize_tags(tags)
     live = []
     errors = []
     acquisition = {"attempted": False, "sources": [], "saved": [], "errors": [], "gap": None}
     gap_reason = ""
-    day = _daily_question_date(query) if not (keywords or project) else None
+    day = _daily_question_date(query) if not (keywords or project or tags) else None
     try:
         if use_model and not (prefer_local_daily and day) and model_configured():
             initial = _model_answer(
                 query, repo, project, keywords, limit, live, context or [], allow_gap=True,
-                save_hints=False,
+                save_hints=False, tags=tags,
             )
             if initial.get("mode") != "knowledge_gap":
                 cited = set(initial.get("citations", []))
@@ -2152,7 +2173,9 @@ def answer(query: str, *, repo: Path, keywords: str = "", project: str = "",
                     for row in initial.get("evidence", [])
                 )
                 if day is None and not accepted:
-                    prepared = _prepared_answer(repo, query, keywords, project, limit, live, errors)
+                    prepared = _prepared_answer(
+                        repo, query, keywords, project, limit, live, errors, tags=tags,
+                    )
                     if prepared is not None:
                         return prepared
                 initial["acquisition"] = acquisition
@@ -2163,13 +2186,13 @@ def answer(query: str, *, repo: Path, keywords: str = "", project: str = "",
         errors.append(str(exc))
 
     if day is None:
-        prepared = _prepared_answer(repo, query, keywords, project, limit, live, errors)
+        prepared = _prepared_answer(repo, query, keywords, project, limit, live, errors, tags=tags)
         if prepared is not None:
             return prepared
 
-    result = _fallback_answer(query, repo, keywords, project, limit, live, day, errors)
+    result = _fallback_answer(query, repo, keywords, project, limit, live, day, errors, tags=tags)
     result["acquisition"] = acquisition
-    if day is None and (gap_reason or not result["evidence"]) and (code_repo or document):
+    if day is None and not tags and (gap_reason or not result["evidence"]) and (code_repo or document):
         from amem.gap_evidence import code_evidence, document_evidence
 
         terms = keywords or query

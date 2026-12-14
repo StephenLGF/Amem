@@ -115,7 +115,10 @@ Agent 日常写入请优先使用：amem submit --file - （kind=learn，带 evi
     "search": """amem search - 全库检索（优先命中 docs/INDEX.md 与项目知识库）
 
 用法：
-  amem search [关键词] [--scope all|docs|memory|daily|sessions|history|tasks] [--workspace 项目] [--limit N] [--json]
+  amem search [关键词] [--scope all|docs|memory|daily|sessions|history|tasks] [--workspace 项目]
+              [--tag 标签 ...] [--limit N] [--json]
+
+  --tag 可重复或用逗号分隔，多个标签取 AND；标签模式仅查本地复核后的正式知识。
 """,
     "git-report": """amem git-report - 精确统计某日 Git 提交（SHA/主题/文件/增删行数）与未提交改动
 
@@ -154,6 +157,16 @@ Agent 日常写入请优先使用：amem submit --file - （kind=learn，带 evi
 用法：
   amem distill [--limit N] [--project 项目] [--status] [--memory-repo DIR] [--json]
 """,
+    "index": """amem index - 显式回填、同步并查看本地正式证据检索索引
+
+用法：
+  amem index rebuild [--memory-repo DIR] [--json]
+  amem index sync [--memory-repo DIR] [--json]
+  amem index status [--memory-repo DIR] [--json]
+
+设置 AMEM_ES_URL 启用同机 Elasticsearch；未设置则只使用本地证据。
+检索仅从 ES 获取候选 ID，本地核对项目、标签和原文后返回。
+""",
     "exam": """amem exam - 候选知识独立考试、显式晋级与复考
 
 用法：
@@ -179,7 +192,7 @@ Agent 日常写入请优先使用：amem submit --file - （kind=learn，带 evi
     "ask": """amem ask - 默认由模型理解提问并给出带引用的回答；--no-llm 只看本地证据。
 
 用法：
-  amem ask "问题" [--keywords 关键词] [--project 项目] [--llm | --no-llm]
+  amem ask "问题" [--keywords 关键词] [--project 项目] [--tag 标签 ...] [--llm | --no-llm]
            [--repo 代码仓 | --doc 文档] [--json]
 
 说明：
@@ -414,6 +427,8 @@ def _cmd_knowledge(command: str, argv: list[str]) -> int:
         parser.add_argument("--status", action="store_true")
     if command == "ask":
         parser.add_argument("query")
+        parser.add_argument("--tag", "--tags", dest="tags", action="append", default=[],
+                            help="正式知识标签；可重复或逗号分隔，多标签取 AND")
         model = parser.add_mutually_exclusive_group()
         model.add_argument("--llm", action="store_true", help="强制让模型理解提问并作答")
         model.add_argument("--no-llm", action="store_true", help="只做本地检索与摘要，不调用模型")
@@ -435,7 +450,28 @@ def _cmd_knowledge(command: str, argv: list[str]) -> int:
         result = answer(args.query, repo=repo, keywords=args.keywords, project=args.project,
                         limit=args.limit, use_model=_ask_uses_model(args.llm, args.no_llm),
                         prefer_local_daily=not args.llm, auto_acquire=False,
-                        code_repo=args.repo, document=args.doc, user_supplied_source=True)
+                        code_repo=args.repo, document=args.doc, user_supplied_source=True,
+                        tags=args.tags)
+    print(json.dumps(result, ensure_ascii=False, indent=None if args.json else 2))
+    return 0
+
+
+def _cmd_index(argv: list[str]) -> int:
+    from amem import index_service
+    from amem.store import resolve_memory_repo
+
+    parser = argparse.ArgumentParser(prog="amem index", description="正式知识索引维护")
+    parser.add_argument("action", choices=("rebuild", "sync", "status"))
+    parser.add_argument("--memory-repo")
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+    repo = resolve_memory_repo(args.memory_repo)
+    operation = {
+        "rebuild": index_service.rebuild,
+        "sync": index_service.sync,
+        "status": index_service.status,
+    }[args.action]
+    result = operation(repo)
     print(json.dumps(result, ensure_ascii=False, indent=None if args.json else 2))
     return 0
 
@@ -609,6 +645,8 @@ def _cmd_search(argv: list[str]) -> int:
     p.add_argument("query", nargs="*")
     p.add_argument("--scope", default="all", choices=("all", "docs", "memory", "daily", "sessions", "history", "tasks"))
     p.add_argument("--workspace", default="")
+    p.add_argument("--tag", "--tags", dest="tags", action="append", default=[],
+                   help="正式知识标签；可重复或逗号分隔，多标签取 AND")
     p.add_argument("--limit", type=int, default=15)
     p.add_argument("--memory-repo")
     p.add_argument("--json", action="store_true")
@@ -619,6 +657,7 @@ def _cmd_search(argv: list[str]) -> int:
         scope=a.scope,
         limit=max(1, min(a.limit, 50)),
         memory_repo=a.memory_repo,
+        tags=a.tags,
     )
     if a.json:
         print(json.dumps(res, ensure_ascii=False))
@@ -942,6 +981,7 @@ _COMMAND_GROUPS: tuple[tuple[str, tuple[Command, ...]], ...] = (
         (
             Command("status", "只读查看归档、待提炼和整理状态", _cmd_status),
             Command("distill", "处理待提炼队列，只产出待考试候选", _run_knowledge("distill")),
+            Command("index", "rebuild/sync/status 维护本地正式证据及可选 ES 索引", _cmd_index),
             Command("exam", "list/run/show/promote/recheck/batch 管理候选考试与受控晋级", _run_exam),
             Command("conflicts", "list / show 编号 / resolve 编号 old|new|both 查看或裁决知识冲突", _run_conflicts),
         ),

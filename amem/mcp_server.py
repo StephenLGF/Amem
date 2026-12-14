@@ -75,17 +75,22 @@ TOOLS: list[dict[str, Any]] = [
                     "default": "all",
                 },
                 "workspace": {"type": "string", "description": "Optional workspace path or project name filter."},
+                "tags": {
+                    "type": "array", "items": {"type": "string"}, "default": [],
+                    "description": "Optional formal-knowledge tags; every supplied tag must match (AND).",
+                },
                 "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 15},
             },
             "additionalProperties": False,
         },
-        "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": True},
     },
     {
         "name": "memory_query",
         "description": (
-            "Search formal knowledge first. On a miss, matching prepared evidence is returned locally with "
+            "Search formal knowledge first. Without tag filters, a miss may return matching prepared evidence locally with "
             "knowledge_tier=prepared and verified=false; this does not promote it or write anything. "
+            "With tags, every hit must match all tags and only formal local/validated-ES evidence is returned. "
             "Read-only, deposited evidence first; on a gap optionally read one preauthorized repository's code "
             "or one preauthorized requirement/design document, without writes or ingestion. "
             "Send code/doc material deliberately via an explicit Agent submission if it should be retained. "
@@ -100,6 +105,10 @@ TOOLS: list[dict[str, Any]] = [
                 "query": {"type": "string"},
                 "keywords": {"type": "string"},
                 "project": {"type": "string"},
+                "tags": {
+                    "type": "array", "items": {"type": "string"}, "default": [],
+                    "description": "Optional formal-knowledge AND tags shared by every model/local search.",
+                },
                 "limit": {"type": "integer", "minimum": 1, "maximum": 30, "default": 8},
                 "use_model": {"type": "boolean", "default": False},
                 "auto_acquire": {
@@ -309,14 +318,18 @@ def call_tool(name: str, arguments: dict[str, Any] | None, memory_repo: Path) ->
         raw_limit = args.get("limit", 15)
         if isinstance(raw_limit, bool) or not isinstance(raw_limit, int) or raw_limit < 1:
             raise ValueError("limit 必须是正整数")
+        from amem.index_service import normalize_tags
+
         return search_memory(
             query=str(args.get("query") or ""),
             workspace=str(args.get("workspace") or ""),
             scope=str(args.get("scope") or "all"),
             limit=min(raw_limit, 50),
             memory_repo=memory_repo,
+            tags=normalize_tags(args.get("tags", ())),
         ), False
     if name == "memory_query":
+        from amem.index_service import normalize_tags
         from amem.knowledge import answer
 
         query = args.get("query")
@@ -331,6 +344,7 @@ def call_tool(name: str, arguments: dict[str, Any] | None, memory_repo: Path) ->
             project=str(args.get("project") or ""), limit=limit,
             use_model=use_model, prefer_local_daily=True, auto_acquire=False,
             code_repo=str(args.get("repo") or ""), document=str(args.get("document") or ""),
+            tags=normalize_tags(args.get("tags", ())),
         ), False
     if name == "memory_save":
         from amem.candidate_stage import stage_legacy_note

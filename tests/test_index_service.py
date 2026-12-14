@@ -1,0 +1,341 @@
+"""Temporary-vault integration tests for the optional index and dimension CLI."""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import io
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from amem import chat, cli, evidence, index_service, knowledge, mcp_server, store
+
+
+class IndexServiceTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory(prefix="amem-index-integration-")
+        self.addCleanup(temporary.cleanup)
+        self.repo = Path(temporary.name).resolve() / "vault"
+        self.repo.mkdir()
+        environment = patch.dict(os.environ, {
+            "AMEM_ES_URL": "",
+            "AMEM_DIMENSION_GAP": "",
+            "AMEM_EVALUATION_EXCLUDED_SOURCES": "",
+            "AMEM_EVALUATION_DATASETS": "",
+        })
+        environment.start()
+        self.addCleanup(environment.stop)
+
+    def add_fact(self, name: str, *, project: str = "demo",
+                 quote: str = "断线恢复沿用原游标。", summary: str = "断线恢复沿用原游标",
+                 tags: str = "deploy backend", state: str = "extracted") -> str:
+        relative = f"history/codex/{name}.md"
+        path = self.repo / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"# {name}\n\n{quote}\n", encoding="utf-8")
+        fingerprint = hashlib.sha256(path.read_bytes()).hexdigest()
+        with knowledge._index(self.repo) as db:
+            db.execute(
+                "INSERT INTO source(path,fingerprint,project,source_day,state) VALUES(?,?,?,?,?)",
+                (relative, fingerprint, project, "2026-01-01", state),
+            )
+            db.execute(
+                "INSERT INTO fact(path,summary,keywords,evidence) VALUES(?,?,?,?)",
+                (relative, summary, tags, quote),
+            )
+        return relative
+
+    def sync_evidence(self) -> None:
+        with knowledge._index(self.repo) as db:
+            evidence.sync(db, self.repo)
+
+    def documents(self) -> list[dict]:
+        with knowledge._read_index(self.repo) as db:
+            return list(evidence.documents(db, self.repo))
+
+    def test_rebuild_sync_and_status_share_real_evidence_documents(self) -> None:
+        self.add_fact("maintenance")
+        with (
+            patch("amem.elastic.enabled", return_value=True),
+            patch("amem.elastic.rebuild", return_value={"indexed": 1}) as remote_rebuild,
+        ):
+            rebuilt = index_service.rebuild(self.repo)
+        self.assertTrue(rebuilt["remote_updated"])
+        self.assertEqual(rebuilt["documents"], 1)
+        self.assertEqual(rebuilt["evidence_sync"]["active"], 1)
+        self.assertEqual(remote_rebuild.call_args.kwargs["alias"], index_service._vault_alias(self.repo))
+        sent = remote_rebuild.call_args.args[0]
+        self.assertEqual(sent, self.documents())
+        self.assertEqual(set(sent[0]), {
+            "id", "path", "project", "summary", "tags", "quote", "dimension",
+            "version", "fingerprint", "start", "end", "knowledge_id",
+        })
+
+        with (
+            patch("amem.elastic.enabled", return_value=True),
+            patch("amem.elastic.sync", return_value={"unchanged": 1}) as remote_sync,
+        ):
+            synchronized = index_service.sync(self.repo)
+        self.assertTrue(synchronized["remote_updated"])
+        self.assertEqual(synchronized["documents"], 1)
+        remote_sync.assert_called_once()
+        report = index_service.status(self.repo)
+        self.assertEqual(report["documents"], 1)
+        self.assertEqual(report["projects"], {"demo": 1})
+        self.assertIn("document_dimensions", report)
+
+        with patch("amem.elastic.rebuild") as disabled_rebuild:
+            disabled = index_service.rebuild(self.repo)
+        self.assertFalse(disabled["enabled"])
+        self.assertFalse(disabled["remote_updated"])
+        disabled_rebuild.assert_not_called()
+
+    def test_remote_hits_are_candidates_and_never_override_local_fields(self) -> None:
+        keep = self.add_fact("remote-valid")
+        other = self.add_fact("remote-other", project="other", quote="另一项目恢复方式。",
+                              summary="另一项目恢复方式")
+        self.sync_evidence()
+        local = next(item for item in self.documents() if item["path"] == keep)
+        other_local = next(item for item in self.documents() if item["path"] == other)
+        forged = dict(local, summary="伪造摘要", quote="伪造引文", project="other")
+        stale = dict(local, fingerprint="0" * 64)
+        prepared = dict(local, id="prepared-doc", path="sessions/prepared.md",
+                        summary="预备库不能返回", quote="预备库不能返回")
+        remote = [prepared, stale, other_local, forged, forged]
+        with (
+            patch("amem.elastic.enabled", return_value=True),
+            patch("amem.elastic.search", return_value=remote) as search,
+        ):
+            result = store.search_memory(
+                query="断线恢复", workspace="demo", memory_repo=self.repo,
+                tags=["deploy", "backend"], limit=10,
+            )
+        self.assertEqual(search.call_args.kwargs["project"], "demo")
+        self.assertEqual(search.call_args.kwargs["tags"], ("deploy", "backend"))
+        self.assertEqual(result["count"], 1)
+        hit = result["entries"][0]
+        self.assertEqual(hit["kind"], "fact")
+        self.assertEqual(hit["source"], keep)
+        self.assertEqual(hit["quote"], "断线恢复沿用原游标。")
+        self.assertEqual(hit["entry"], "断线恢复沿用原游标")
+        self.assertEqual(hit["project"], "demo")
+        self.assertEqual(hit["tags"], ["deploy", "backend"])
+        self.assertEqual(hit["retrieval"], "elasticsearch")
+
+    def test_candidate_first_reads_only_one_current_source(self) -> None:
+        chosen = self.add_fact("chosen")
+        self.add_fact("same-source-peer", quote="另一个文件。", summary="另一个文件")
+        for index in range(30):
+            self.add_fact(f"not-returned-{index}")
+        self.sync_evidence()
+        selected = next(item for item in self.documents() if item["path"] == chosen)
+        remote = {name: selected[name] for name in ("id", "path", "fingerprint")}
+        with (
+            patch("amem.evidence._read_source", wraps=evidence._read_source) as reads,
+            patch("amem.elastic.enabled", return_value=True),
+            patch("amem.elastic.search", return_value=[remote, remote]) as lookup,
+        ):
+            hits = index_service.search_formal(self.repo, "断线恢复", project="demo", limit=2)
+        self.assertEqual([row["source"] for row in hits], [chosen])
+        self.assertEqual(hits[0]["quote"], "断线恢复沿用原游标。")
+        self.assertEqual(reads.call_count, 1)
+        self.assertEqual(reads.call_args.args[1], chosen)
+        self.assertEqual(lookup.call_args.kwargs["limit"], 6)
+        self.assertTrue(lookup.call_args.kwargs["identities_only"])
+        alias = lookup.call_args.kwargs["alias"]
+        self.assertEqual(alias, index_service._vault_alias(self.repo))
+        self.assertNotEqual(alias, index_service._vault_alias(self.repo.parent / "other"))
+        self.assertNotIn(str(self.repo), alias)
+
+    def test_document_filter_empty_and_literal_ids(self) -> None:
+        self.add_fact("known")
+        self.sync_evidence()
+        with knowledge._read_index(self.repo) as db, patch("amem.evidence._read_source") as reads:
+            self.assertEqual(list(evidence.documents(db, self.repo, document_ids=())), [])
+            self.assertEqual(list(evidence.documents(db, self.repo, document_ids=("' OR 1=1 --",))), [])
+        reads.assert_not_called()
+
+    def test_remote_summary_match_cannot_bypass_quote_grounding(self) -> None:
+        bad = self.add_fact("summary-hits", quote="这条实际只讲种植兰花。", summary="断线恢复沿用原游标")
+        good = self.add_fact("locally-grounded")
+        self.sync_evidence()
+        candidate = next(item for item in self.documents() if item["path"] == bad)
+        with (
+            patch("amem.elastic.enabled", return_value=True),
+            patch("amem.elastic.search", return_value=[candidate]),
+        ):
+            hits = index_service.search_formal(self.repo, "断线恢复", project="demo", limit=3)
+        self.assertEqual([(row["source"], row["retrieval"]) for row in hits],
+                         [(good, "local_evidence")])
+
+    def test_stale_cross_project_and_prepared_only_hits_fall_back_safely(self) -> None:
+        keep = self.add_fact("poison-fallback")
+        other = self.add_fact("poison-other", project="other", quote="其他项目不能泄漏。",
+                              summary="其他项目不能泄漏")
+        self.sync_evidence()
+        local = next(item for item in self.documents() if item["path"] == keep)
+        other_local = next(item for item in self.documents() if item["path"] == other)
+        remote = [dict(local, fingerprint="f" * 64), other_local,
+                  dict(local, id="prepared-only", summary="预备内容", quote="预备内容")]
+        with (
+            patch("amem.elastic.enabled", return_value=True),
+            patch("amem.elastic.search", return_value=remote),
+        ):
+            entries = store.search_memory(
+                query="断线恢复", workspace="demo", memory_repo=self.repo,
+                tags=["deploy", "backend"],
+            )["entries"]
+        self.assertEqual([item["source"] for item in entries], [keep])
+        self.assertEqual(entries[0]["retrieval"], "local_evidence")
+
+    def test_disconnection_searches_both_new_and_legacy_local_knowledge(self) -> None:
+        new_source = self.add_fact("new-local", quote="维度恢复保留新游标。",
+                                   summary="维度恢复保留新游标")
+        self.sync_evidence()
+        old_source = self.add_fact("old-local", project="legacy-only")
+        # Remove only the second-generation rows: the old fact remains valid and
+        # exercises the pre-existing SQLite retrieval path.
+        with knowledge._index(self.repo) as db:
+            for table in ("knowledge_evidence", "knowledge_batch", "legacy_fact_state",
+                          "knowledge_version", "knowledge", "evidence"):
+                db.execute(f"DELETE FROM {table}")
+        (self.repo / "MEMORY.md").write_text("- 恢复保留旧 Markdown 知识\n", encoding="utf-8")
+        with (
+            patch("amem.elastic.enabled", side_effect=RuntimeError("offline")),
+        ):
+            new_entries = store.search_memory(
+                query="维度恢复", workspace="demo", memory_repo=self.repo,
+            )["entries"]
+            old_entries = store.search_memory(
+                query="断线恢复", workspace="legacy-only", memory_repo=self.repo,
+            )["entries"]
+            markdown_entries = store.search_memory(
+                query="恢复 Markdown", workspace="", memory_repo=self.repo,
+            )["entries"]
+        self.assertIn(new_source, [item["source"] for item in new_entries])
+        self.assertIn(old_source, [item["source"] for item in old_entries])
+        self.assertIn("memory", [item["kind"] for item in markdown_entries])
+
+    def test_offline_tag_and_and_tag_only_listing_do_not_return_untagged_notes(self) -> None:
+        both = self.add_fact("tag-both")
+        self.add_fact("tag-one", tags="deploy", quote="只有单标签的恢复记录。",
+                      summary="只有单标签的恢复记录")
+        self.sync_evidence()
+        (self.repo / "MEMORY.md").write_text("- 恢复 deploy backend 普通笔记\n", encoding="utf-8")
+        with patch("amem.elastic.enabled", side_effect=RuntimeError("offline")):
+            filtered = store.search_memory(
+                query="恢复", workspace="demo", memory_repo=self.repo,
+                tags=["deploy", "backend"],
+            )
+            listing = store.search_memory(
+                workspace="demo", memory_repo=self.repo, tags=["deploy,backend"],
+            )
+        self.assertEqual([item["source"] for item in filtered["entries"]], [both])
+        self.assertEqual([item["source"] for item in listing["entries"]], [both])
+        self.assertNotIn("memory", {item["kind"] for item in filtered["entries"]})
+
+    def test_edited_or_isolated_sources_never_return_remote_content(self) -> None:
+        source = self.add_fact("invalid-after-sync")
+        self.sync_evidence()
+        document = self.documents()[0]
+        (self.repo / source).write_text("原文已经变化。\n", encoding="utf-8")
+        with (
+            patch("amem.elastic.enabled", return_value=True),
+            patch("amem.elastic.search", return_value=[document]),
+        ):
+            stale_entries = store.search_memory(
+                query="断线恢复", workspace="demo", memory_repo=self.repo,
+            )["entries"]
+        self.assertFalse(stale_entries)
+
+        # Recreate a valid record, then isolate its exact source without syncing
+        # away the now-stale remote candidate first.
+        second = self.add_fact("isolated-source")
+        self.sync_evidence()
+        isolated = next(item for item in self.documents() if item["path"] == second)
+        with (
+            patch.dict(os.environ, {
+                "AMEM_EVALUATION_ISOLATION": "1",
+                "AMEM_EVALUATION_EXCLUDED_SOURCES": second,
+            }),
+            patch("amem.elastic.enabled", return_value=True),
+            patch("amem.elastic.search", return_value=[isolated]),
+        ):
+            isolated_entries = store.search_memory(
+                query="断线恢复", workspace="demo", memory_repo=self.repo,
+            )["entries"]
+        self.assertFalse(isolated_entries)
+
+    def test_ask_chat_and_mcp_reuse_shared_index(self) -> None:
+        source = self.add_fact("shared-query")
+        self.sync_evidence()
+        document = self.documents()[0]
+        with (
+            patch("amem.elastic.enabled", return_value=True),
+            patch("amem.elastic.search", return_value=[document]),
+            patch("amem.knowledge._prepared_answer", return_value=None),
+        ):
+            report = knowledge.answer(
+                "断线如何恢复？", repo=self.repo, project="demo", use_model=False,
+                tags=["deploy", "backend"],
+            )
+        self.assertEqual(report["evidence"][0]["source"], source)
+        self.assertEqual(report["evidence"][0]["quote"], "断线恢复沿用原游标。")
+
+        output = io.StringIO()
+        with (
+            patch("amem.elastic.enabled", return_value=True),
+            patch("amem.elastic.search", return_value=[document]),
+        ):
+            chat.converse(
+                repo=self.repo, project="demo", limit=5,
+                stream=io.StringIO("断线如何恢复？\n"), output=output,
+                json_output=True, use_model=False,
+            )
+        chat_report = json.loads(output.getvalue())
+        self.assertEqual(chat_report["evidence"][0]["source"], source)
+
+        with patch("amem.knowledge.answer", return_value={"answer": "local"}) as answer:
+            payload, is_error = mcp_server.call_tool(
+                "memory_query", {"query": "恢复", "tags": ["deploy", "backend"]}, self.repo,
+            )
+        self.assertFalse(is_error)
+        self.assertEqual(payload, {"answer": "local"})
+        self.assertEqual(answer.call_args.kwargs["tags"], ("deploy", "backend"))
+
+        with patch("amem.mcp_server.search_memory", return_value={"count": 0, "entries": []}) as search:
+            payload, is_error = mcp_server.call_tool(
+                "memory_search", {"query": "恢复", "tags": ["deploy", "backend"]}, self.repo,
+            )
+        self.assertFalse(is_error)
+        self.assertEqual(payload["count"], 0)
+        self.assertEqual(search.call_args.kwargs["tags"], ("deploy", "backend"))
+
+    def test_index_cli_status_and_legacy_exam_help(self) -> None:
+        self.add_fact("explicit-index")
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(cli.main(["index", "rebuild", "--memory-repo", str(self.repo), "--json"]), 0)
+        self.assertEqual(json.loads(output.getvalue())["documents"], 1)
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(cli.main(["index", "status", "--memory-repo", str(self.repo), "--json"]), 0)
+        self.assertEqual(json.loads(output.getvalue())["documents"], 1)
+
+    def test_cli_ask_forwards_multi_tags_without_reading_model_config(self) -> None:
+        with patch("amem.knowledge.answer", return_value={"answer": "local"}) as answer:
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                rc = cli.main([
+                    "ask", "恢复", "--project", "demo", "--tag", "deploy,backend",
+                    "--tag", "recovery", "--no-llm", "--memory-repo", str(self.repo),
+                ])
+        self.assertEqual(rc, 0)
+        self.assertEqual(answer.call_args.kwargs["tags"], ["deploy,backend", "recovery"])
+        self.assertFalse(answer.call_args.kwargs["use_model"])
+
+
+if __name__ == "__main__":
+    unittest.main()

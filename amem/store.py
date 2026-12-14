@@ -1017,7 +1017,11 @@ def search_memory(
     memory_repo: Path | str | None = None,
     include_formal: bool = True,
     evidence_only_docs: bool | None = None,
+    tags=(),
 ) -> dict[str, Any]:
+    from amem.index_service import normalize_tags
+
+    wanted_tags = normalize_tags(tags)
     norm_scope = str(scope or "all").strip().lower()
     if norm_scope not in {"all", "docs", "memory", "daily", "sessions", "history", "tasks"}:
         raise ValueError("scope 必须是 all、docs、memory、daily、sessions、history 或 tasks")
@@ -1224,14 +1228,26 @@ def search_memory(
                 )
                 task_count += 1
 
-    if limit and (terms or not raw_query):
+    # Tag filtering belongs to the new formal evidence documents.  Returning
+    # untagged Markdown/daily/session rows here would silently bypass the AND
+    # filter and could mix an unrelated project conversation into the response.
+    if not wanted_tags and limit and (terms or not raw_query):
         collect(exact=True)
     # Only fall back when nothing matched precisely, so normal exact queries keep their behavior.
-    if limit and not results and fallback_terms:
+    if not wanted_tags and limit and not results and fallback_terms:
         collect(exact=False)
 
-    if limit and include_formal and raw_query and norm_scope in {"all", "memory"} and (not ws_filter or project):
-        for item in _formal_search_rows(repo, raw_query, project, source_limit):
+    if limit and include_formal and (raw_query or wanted_tags) and norm_scope in {"all", "memory"} and (not ws_filter or project):
+        from amem.index_service import search_formal
+
+        indexed = search_formal(
+            repo, raw_query, project=project, tags=wanted_tags, limit=source_limit,
+        )
+        # Valid ES hits take the formal slots.  Disconnection certainly comes here;
+        # empty/all-rejected remote hits use the old formal retrieval as well.
+        if not indexed and not wanted_tags and raw_query:
+            indexed = _formal_search_rows(repo, raw_query, project, source_limit)
+        for item in indexed:
             fields = dict(item)
             add("fact", fields.pop("source"), fields.pop("entry"), fields.pop("path"),
                 fields.pop("score"), fields)
