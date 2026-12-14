@@ -37,10 +37,10 @@ _SCAN_BATCH = 500
 _MAX_RESPONSE_BYTES = 32 * 1024 * 1024
 _DOCUMENT_FIELDS = (
     "id", "path", "project", "summary", "tags", "quote", "dimension",
-    "version", "fingerprint", "start", "end", "knowledge_id",
+    "version", "fingerprint", "start", "end", "knowledge_id", "source_day",
 )
 _FIELD_SET = frozenset(_DOCUMENT_FIELDS)
-_STRING_FIELDS = frozenset({"path", "project", "summary", "quote", "dimension", "fingerprint"})
+_STRING_FIELDS = frozenset({"path", "project", "summary", "quote", "dimension", "fingerprint", "source_day"})
 _IDENTIFIER_FIELDS = frozenset({"version", "knowledge_id"})
 _MAX_SUMMARY_CHARS = 600
 _MAX_QUOTE_CHARS = 900
@@ -195,6 +195,7 @@ def _mapping() -> dict[str, Any]:
                 "dimension": dict(keyword_text),
                 "version": {"type": "keyword"},
                 "fingerprint": {"type": "keyword"},
+                "source_day": {"type": "keyword"},
                 "start": {"type": "long"},
                 "end": {"type": "long"},
                 "knowledge_id": dict(keyword_text),

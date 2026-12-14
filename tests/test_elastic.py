@@ -515,7 +515,7 @@ class ElasticTest(unittest.TestCase):
             self.assertNotIn(fixture_value, str(raised.exception))
 
     def test_bulk_payload_contains_only_schema_fields(self):
-        document = self.documents()[0]
+        document = dict(self.documents()[0], source_day="2026-01-01")
         elastic.rebuild([document])
         bulk = next(request for request in self.server.requests if request["path"].endswith("/_bulk"))
         lines = [json.loads(line) for line in bulk["raw"].decode("utf-8").splitlines()]

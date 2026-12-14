@@ -1036,6 +1036,16 @@ def search_memory(
     source_limit = max(limit, 12)
     results: list[dict[str, Any]] = []
 
+    formal_scope = (limit and include_formal and (raw_query or wanted_tags)
+                    and norm_scope in {"all", "memory"} and (not ws_filter or project))
+    if formal_scope and raw_query:
+        from amem.index_service import search_indexed
+
+        remote = search_indexed(repo, raw_query, project=project, tags=wanted_tags, limit=limit)
+        if remote:
+            return {"scope": norm_scope, "memory_repo": str(repo), "count": len(remote),
+                    "entries": [{"kind": "fact", **item} for item in remote]}
+
     def matches_ws(text_lower: str) -> bool:
         if not ws_filter:
             return True
@@ -1241,10 +1251,10 @@ def search_memory(
         from amem.index_service import search_formal
 
         indexed = search_formal(
-            repo, raw_query, project=project, tags=wanted_tags, limit=source_limit,
+            repo, raw_query, project=project, tags=wanted_tags, limit=source_limit, use_index=False,
         )
-        # Valid ES hits take the formal slots.  Disconnection certainly comes here;
-        # empty/all-rejected remote hits use the old formal retrieval as well.
+        # No sealed ES excerpt was accepted. Use local verified evidence, then
+        # the legacy SQLite reader if no local evidence document matched.
         if not indexed and not wanted_tags and raw_query:
             indexed = _formal_search_rows(repo, raw_query, project, source_limit)
         for item in indexed:

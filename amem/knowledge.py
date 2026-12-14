@@ -1840,9 +1840,13 @@ def search_memory_with_source_weights(**kwargs) -> dict:
 
 def _search_evidence(repo: Path, terms: str, project: str, limit: int, scope: str = "all",
                      tags=()) -> list[dict]:
-    evidence = []
     raw = search_memory(query=terms, workspace=project, scope=scope, limit=limit,
                         memory_repo=repo, evidence_only_docs=True, tags=tags)["entries"]
+    return _evidence_from_rows(repo, raw, limit)
+
+
+def _evidence_from_rows(repo: Path, raw: list[dict], limit: int) -> list[dict]:
+    evidence = []
     for row in raw:
         source = row.get("note_path") or row.get("source") or row.get("path")
         note = Path(source)
@@ -1855,6 +1859,10 @@ def _search_evidence(repo: Path, terms: str, project: str, limit: int, scope: st
         item = {"source": note.as_posix(), "text": row.get("entry", "")[:2500]}
         if row.get("knowledge_tier") == "formal" and row.get("quote"):
             item["quote"] = row["quote"]
+        if row.get("retrieval") == "elasticsearch":
+            item.update({key: row[key] for key in (
+                "start", "end", "version", "source_day", "fingerprint", "knowledge_id", "retrieval",
+            ) if key in row})
         evidence.append(item)
     # Preserve the exact pre-weighting top-limit recall set, then reorder it.
     return rank_with_source_weights(evidence[:limit], repo=repo)
@@ -2097,10 +2105,12 @@ def _prepared_answer(repo: Path, query: str, keywords: str, project: str, limit:
 
 
 def _fallback_answer(query: str, repo: Path, keywords: str, project: str, limit: int,
-                     live: list[dict], day: date | None, errors: list[str], tags=()) -> dict:
+                     live: list[dict], day: date | None, errors: list[str], tags=(), indexed_rows=None) -> dict:
     terms = day.isoformat() if day else keywords or query
     if day:
         evidence = _daily_evidence(repo, terms)
+    elif indexed_rows:
+        evidence = _evidence_from_rows(repo, indexed_rows, limit)
     else:
         evidence = []
         if not keywords:
@@ -2185,12 +2195,18 @@ def answer(query: str, *, repo: Path, keywords: str = "", project: str = "",
         # A model transport failure is not itself evidence of a knowledge gap.
         errors.append(str(exc))
 
+    indexed_rows = []
     if day is None:
+        from amem.index_service import search_indexed
+        indexed_rows = search_indexed(repo, keywords or query, project=project_slug(project),
+                                      tags=tags, limit=limit)
+    if day is None and not indexed_rows:
         prepared = _prepared_answer(repo, query, keywords, project, limit, live, errors, tags=tags)
         if prepared is not None:
             return prepared
 
-    result = _fallback_answer(query, repo, keywords, project, limit, live, day, errors, tags=tags)
+    result = _fallback_answer(query, repo, keywords, project, limit, live, day, errors,
+                              tags=tags, indexed_rows=indexed_rows)
     result["acquisition"] = acquisition
     if day is None and not tags and (gap_reason or not result["evidence"]) and (code_repo or document):
         from amem.gap_evidence import code_evidence, document_evidence

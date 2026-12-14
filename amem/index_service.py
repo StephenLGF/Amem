@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib
+import json
 import re
 import sqlite3
 from itertools import islice
@@ -33,7 +34,7 @@ def _module(name: str):
 def _vault_alias(repo: Path) -> str:
     """Separate index lifecycles without including the local vault path on the wire."""
     identity = hashlib.sha256(str(repo.resolve()).encode("utf-8")).hexdigest()
-    return "amem-vault-" + identity
+    return "amem-fragment-v2-" + identity
 
 
 def normalize_tags(tags: Any = ()) -> tuple[str, ...]:
@@ -117,6 +118,7 @@ def _row(document: dict[str, Any], repo: Path, *, score: float, backend: str) ->
         "entry": summary, "quote": document["quote"], "project": document["project"],
         "knowledge_tier": "formal", "tags": list(document["tags"]),
         "retrieval": backend, "score": score, **extra,
+        **({"source_day": document["source_day"]} if "source_day" in document else {}),
     }
 
 
@@ -138,8 +140,111 @@ def _local_tag_hits(documents: list[dict[str, Any]], repo: Path, query: str,
     return (found[1.0] + found[0.95])[:limit]
 
 
+_ES_FIELDS = (*_DOC_FIELDS, "source_day")
+
+
+def _fragment_sha(document: dict[str, Any]) -> str:
+    payload = {key: document.get(key) for key in _ES_FIELDS}
+    return hashlib.sha256(json.dumps(
+        payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+    ).encode("utf-8")).hexdigest()
+
+
+def _seal_fragments(db: sqlite3.Connection, documents: list[dict[str, Any]]) -> None:
+    db.execute("""CREATE TABLE IF NOT EXISTS es_fragment_manifest (
+        document_id TEXT PRIMARY KEY, fragment_sha TEXT NOT NULL
+    )""")
+    db.execute("DELETE FROM es_fragment_manifest")
+    db.executemany("INSERT INTO es_fragment_manifest VALUES (?,?)",
+                   ((str(item["id"]), _fragment_sha(item)) for item in documents))
+
+
+def _sealed_fragments(db: sqlite3.Connection, identifiers: tuple[str, ...]) -> dict:
+    if not identifiers or len(identifiers) > _MAX_CANDIDATE_IDS:
+        return {}
+    placeholders = ",".join("?" for _ in identifiers)
+    isolation = ""
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='manual_batch_disposition'").fetchone():
+        isolation = """AND NOT EXISTS (SELECT 1 FROM manual_batch_disposition q
+          WHERE q.path=s.path AND q.fingerprint=s.fingerprint
+          AND q.applied_state='review_quarantined')"""
+    sql = f"""SELECT m.document_id,m.fragment_sha,s.path,s.fingerprint,s.project,s.source_day
+              FROM es_fragment_manifest m
+              JOIN knowledge_evidence d ON d.document_id=m.document_id
+              JOIN knowledge_version v ON v.id=d.version_id AND v.state='active'
+              JOIN knowledge k ON k.knowledge_id=v.knowledge_id
+              JOIN evidence e ON e.id=d.evidence_id
+              JOIN source s ON s.path=e.path AND s.fingerprint=e.fingerprint
+                AND s.project=v.project AND s.state='extracted'
+              LEFT JOIN legacy_fact_state l ON l.version_id=v.id AND l.knowledge_id=k.knowledge_id
+              LEFT JOIN fact f ON f.id=l.fact_id
+              WHERE m.document_id IN ({placeholders})
+              AND (k.origin='published' OR (k.origin='legacy' AND k.current_version_id=v.id
+                   AND l.state='active' AND f.path=s.path))
+              AND NOT EXISTS (SELECT 1 FROM evaluation_skip x
+                WHERE x.path=s.path AND x.fingerprint=s.fingerprint)
+              {isolation}"""
+    return {row[0]: tuple(row[1:]) for row in db.execute(sql, identifiers)}
+
+
+def search_indexed(repo: Path | str, query: str, *, project: str = "",
+                   tags: Any = (), source_day: str = "", limit: int = 15) -> list[dict[str, Any]]:
+    """Retrieve sealed excerpts only; never read local Markdown or SQLite quote bodies."""
+    from amem.store import _formal_query, _formal_quote_score
+    repo = Path(repo).resolve()
+    wanted_tags = normalize_tags(tags)
+    limit = max(0, int(limit))
+    exact, concepts, identifiers = _formal_query(query)
+    if not exact or not limit or not (repo / ".amem" / "knowledge.sqlite3").is_file():
+        return []
+    try:
+        elastic = _module("elastic")
+        if not elastic.enabled():
+            return []
+        budget = min(_MAX_CANDIDATE_IDS, limit * 3)
+        remote = elastic.search(query, project=project, tags=wanted_tags,
+                                limit=budget, alias=_vault_alias(repo))
+        candidates = []
+        for raw in islice(remote, budget):
+            item = _as_dict(raw)
+            identity = _document_identity(item) if item is not None else None
+            if (identity is not None and 0 < len(identity[0]) <= 256
+                    and len(identity[1]) <= 1024 and _FINGERPRINT.fullmatch(identity[2])
+                    and isinstance(item.get("quote"), str) and 0 < len(item["quote"]) <= 900
+                    and isinstance(item.get("summary"), str) and len(item["summary"]) <= 600):
+                candidates.append((identity, item))
+        with knowledge._read_index(repo) as db:
+            sealed = _sealed_fragments(db, tuple(dict.fromkeys(identity[0] for identity, _ in candidates)))
+        rules = knowledge._evaluation_rules(repo) if knowledge._evaluation_isolation_enabled() else {}
+        result = []
+        seen = set()
+        for (identifier, path, fingerprint), item in candidates:
+            if identifier in seen or identifier not in sealed:
+                continue
+            digest, current_path, current_fingerprint, current_project, current_day = sealed[identifier]
+            if ((path, fingerprint, item.get("project"), item.get("source_day")) !=
+                    (current_path, current_fingerprint, current_project, current_day)
+                    or project and current_project != project or source_day and current_day != source_day
+                    or digest != _fragment_sha(item)
+                    or knowledge._matched_evaluation_rule(repo, path, rules) is not None):
+                continue
+            normalized = normalize_tags(item.get("tags") or ())
+            if not set(wanted_tags).issubset(normalized):
+                continue
+            score = _formal_quote_score(item["quote"], exact, concepts, identifiers)
+            if score:
+                seen.add(identifier)
+                result.append(_row(item, repo, score=score, backend="elasticsearch"))
+                if len(result) >= limit:
+                    break
+        return result
+    except Exception:  # Unsupported, unavailable and unsealed indexes all fall back locally.
+        return []
+
+
 def search_formal(repo: Path | str, query: str, *, project: str = "",
-                  tags: Any = (), limit: int = 15) -> list[dict[str, Any]]:
+                  tags: Any = (), limit: int = 15, source_day: str = "",
+                  use_index: bool = True) -> list[dict[str, Any]]:
     """Return local-validated ES hits, or current local evidence on a miss.
 
     No remote exception escapes into the legacy query path.  If the second-
@@ -154,70 +259,44 @@ def search_formal(repo: Path | str, query: str, *, project: str = "",
     database = repo / ".amem" / "knowledge.sqlite3"
     if not limit or not database.is_file() or (not query and not wanted_tags):
         return []
-    if query:
-        from amem.store import _formal_query, _formal_quote_score
-
-        exact, concepts, identifiers = _formal_query(query)
-        if not exact:
-            return []
-        try:
-            elastic = _module("elastic")
-            if elastic.enabled():
-                budget = min(_MAX_CANDIDATE_IDS, limit * 3)
-                remote = elastic.search(query, project=project, tags=wanted_tags,
-                                        limit=budget, identities_only=True, alias=_vault_alias(repo))
-                ordered = {}
-                for raw in islice(remote, budget):
-                    candidate = _as_dict(raw)
-                    identity = _document_identity(candidate) if candidate is not None else None
-                    if (identity is not None and 0 < len(identity[0]) <= 256
-                            and len(identity[1]) <= 1024 and _FINGERPRINT.fullmatch(identity[2])):
-                        ordered[identity] = None
-                if ordered:
-                    with knowledge._read_index(repo) as db:
-                        documents = _valid_documents(db, repo, project, document_ids=(
-                            identity[0] for identity in ordered
-                        ))
-                    local = {_document_identity(item): item for item in documents}
-                    accepted = []
-                    for identity in ordered:
-                        item = local.get(identity)
-                        if item is None or not set(wanted_tags).issubset(item["tags"]):
-                            continue
-                        # ES also matches summaries/tags. A formal hit still needs
-                        # the same local quote grounding as the offline scorer.
-                        score = _formal_quote_score(item["quote"], exact, concepts, identifiers)
-                        if score:
-                            accepted.append(_row(item, repo, score=score, backend="elasticsearch"))
-                            if len(accepted) >= limit:
-                                break
-                    if accepted:
-                        return accepted
-        except Exception:  # Optional transport/index failures never suppress local retrieval.
-            pass
+    if use_index and query:
+        accepted = search_indexed(repo, query, project=project, tags=wanted_tags,
+                                  source_day=source_day, limit=limit)
+        if accepted:
+            return accepted
     try:
         with knowledge._read_index(repo) as db:
             documents = _valid_documents(db, repo, project)
+            if source_day:
+                eligible = {row[0] for row in db.execute("SELECT path FROM source WHERE source_day=?", (source_day,))}
+                documents = [item for item in documents if item["path"] in eligible]
     except (OSError, RuntimeError, ValueError, sqlite3.Error, ImportError):
         return []
     return _local_tag_hits(documents, repo, query, wanted_tags, limit)
 
 
-def _prepare_documents(repo: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+def _prepare_documents(repo: Path, *, seal: bool = False) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     with knowledge._index(repo) as db:
         evidence = _module("evidence")
         evidence.ensure(db)
         synced = evidence.sync(db, repo)
         documents = list(evidence.documents(db, repo))
+        if seal:
+            dates = {row[0]: row[1] for row in db.execute("SELECT path,source_day FROM source")}
+            for item in documents:
+                item["source_day"] = dates[item["path"]]
+            # The current manifest is committed before remote writes. An old or
+            # partially updated index can only serve fragments still sealed here.
+            _seal_fragments(db, documents)
     return synced if isinstance(synced, dict) else {"result": synced}, documents
 
 
 def rebuild(repo: Path | str) -> dict[str, Any]:
     """Backfill local evidence and explicitly rebuild the optional remote index."""
     repo = Path(repo).resolve()
-    synced, documents = _prepare_documents(repo)
     elastic = _module("elastic")
     enabled = bool(elastic.enabled())
+    synced, documents = _prepare_documents(repo, seal=enabled)
     if enabled:
         elastic.rebuild(documents, alias=_vault_alias(repo))
     return {
@@ -229,9 +308,9 @@ def rebuild(repo: Path | str) -> dict[str, Any]:
 def sync(repo: Path | str) -> dict[str, Any]:
     """Backfill local evidence and explicitly synchronize the remote index."""
     repo = Path(repo).resolve()
-    synced, documents = _prepare_documents(repo)
     elastic = _module("elastic")
     enabled = bool(elastic.enabled())
+    synced, documents = _prepare_documents(repo, seal=enabled)
     if enabled:
         elastic.sync(documents, alias=_vault_alias(repo))
     return {
@@ -243,10 +322,11 @@ def sync(repo: Path | str) -> dict[str, Any]:
 def status(repo: Path | str) -> dict[str, Any]:
     """Report local valid document counts and dimensions."""
     repo = Path(repo).resolve()
-    with knowledge._index(repo) as db:
-        evidence = _module("evidence")
-        evidence.ensure(db)
-        documents = _valid_documents(db, repo)
+    try:
+        with knowledge._read_index(repo) as db:
+            documents = _valid_documents(db, repo)
+    except (OSError, RuntimeError, ValueError, sqlite3.Error, ImportError):
+        documents = []
     try:
         enabled = bool(_module("elastic").enabled())
     except Exception:  # noqa: BLE001 - a broken optional backend has a readable status

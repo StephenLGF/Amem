@@ -7,6 +7,8 @@ import hashlib
 import io
 import json
 import os
+import subprocess
+import threading
 import tempfile
 import unittest
 from pathlib import Path
@@ -50,15 +52,15 @@ class IndexServiceTests(unittest.TestCase):
         return relative
 
     def sync_evidence(self) -> None:
-        with knowledge._index(self.repo) as db:
-            evidence.sync(db, self.repo)
+        index_service._prepare_documents(self.repo, seal=True)
 
     def documents(self) -> list[dict]:
         with knowledge._read_index(self.repo) as db:
-            return list(evidence.documents(db, self.repo))
+            result = list(evidence.documents(db, self.repo))
+        return [dict(item, source_day="2026-01-01") for item in result]
 
     def test_rebuild_sync_and_status_share_real_evidence_documents(self) -> None:
-        self.add_fact("maintenance")
+        self.add_fact("UNPUBLISHED_FULL_SOURCE_MARKER")
         with (
             patch("amem.elastic.enabled", return_value=True),
             patch("amem.elastic.rebuild", return_value={"indexed": 1}) as remote_rebuild,
@@ -70,9 +72,10 @@ class IndexServiceTests(unittest.TestCase):
         self.assertEqual(remote_rebuild.call_args.kwargs["alias"], index_service._vault_alias(self.repo))
         sent = remote_rebuild.call_args.args[0]
         self.assertEqual(sent, self.documents())
+        self.assertNotIn("# UNPUBLISHED_FULL_SOURCE_MARKER", json.dumps(sent, ensure_ascii=False))
         self.assertEqual(set(sent[0]), {
             "id", "path", "project", "summary", "tags", "quote", "dimension",
-            "version", "fingerprint", "start", "end", "knowledge_id",
+            "version", "fingerprint", "start", "end", "knowledge_id", "source_day",
         })
 
         with (
@@ -105,7 +108,7 @@ class IndexServiceTests(unittest.TestCase):
         stale = dict(local, fingerprint="0" * 64)
         prepared = dict(local, id="prepared-doc", path="sessions/prepared.md",
                         summary="预备库不能返回", quote="预备库不能返回")
-        remote = [prepared, stale, other_local, forged, forged]
+        remote = [prepared, stale, other_local, forged, local, local]
         with (
             patch("amem.elastic.enabled", return_value=True),
             patch("amem.elastic.search", return_value=remote) as search,
@@ -126,30 +129,103 @@ class IndexServiceTests(unittest.TestCase):
         self.assertEqual(hit["tags"], ["deploy", "backend"])
         self.assertEqual(hit["retrieval"], "elasticsearch")
 
-    def test_candidate_first_reads_only_one_current_source(self) -> None:
+    def test_successful_indexed_search_and_ask_read_no_markdown(self) -> None:
         chosen = self.add_fact("chosen")
         self.add_fact("same-source-peer", quote="另一个文件。", summary="另一个文件")
         for index in range(30):
             self.add_fact(f"not-returned-{index}")
         self.sync_evidence()
         selected = next(item for item in self.documents() if item["path"] == chosen)
-        remote = {name: selected[name] for name in ("id", "path", "fingerprint")}
+        remote = selected
+        (self.repo / "MEMORY.md").write_text("- Unrelated raw text.\n")
+        original = Path.read_text
+
+        def no_markdown(path, *args, **kwargs):
+            if path.suffix == ".md":
+                raise AssertionError("unexpected Markdown read")
+            return original(path, *args, **kwargs)
         with (
-            patch("amem.evidence._read_source", wraps=evidence._read_source) as reads,
+            patch("amem.evidence._read_source", side_effect=AssertionError("source verification on hot path")) as reads,
+            patch.object(Path, "read_text", no_markdown),
+            patch("amem.knowledge._prepared_answer", side_effect=AssertionError("prep consulted before formal")),
             patch("amem.elastic.enabled", return_value=True),
             patch("amem.elastic.search", return_value=[remote, remote]) as lookup,
         ):
             hits = index_service.search_formal(self.repo, "断线恢复", project="demo", limit=2)
+            searched = store.search_memory(query="断线恢复", workspace="demo", memory_repo=self.repo)
+            report = knowledge.answer("断线恢复", repo=self.repo, project="demo", use_model=False)
         self.assertEqual([row["source"] for row in hits], [chosen])
         self.assertEqual(hits[0]["quote"], "断线恢复沿用原游标。")
-        self.assertEqual(reads.call_count, 1)
-        self.assertEqual(reads.call_args.args[1], chosen)
-        self.assertEqual(lookup.call_args.kwargs["limit"], 6)
-        self.assertTrue(lookup.call_args.kwargs["identities_only"])
+        reads.assert_not_called()
+        self.assertEqual(searched["entries"][0]["retrieval"], "elasticsearch")
+        self.assertEqual(report["evidence"][0]["source_day"], "2026-01-01")
+        self.assertEqual(report["evidence"][0]["start"], selected["start"])
+        self.assertEqual(lookup.call_args_list[0].kwargs["limit"], 6)
         alias = lookup.call_args.kwargs["alias"]
         self.assertEqual(alias, index_service._vault_alias(self.repo))
         self.assertNotEqual(alias, index_service._vault_alias(self.repo.parent / "other"))
         self.assertNotIn(str(self.repo), alias)
+
+    def test_real_cli_process_returns_indexed_fragment_without_opening_markdown(self) -> None:
+        from http.server import ThreadingHTTPServer
+        from test_elastic import FakeElasticsearchHandler
+
+        marker = "CLI_RAW_OUTSIDE_FRAGMENT_81"
+        source = self.add_fact(marker)
+        server = ThreadingHTTPServer(("127.0.0.1", 0), FakeElasticsearchHandler)
+        server.indices, server.aliases, server.requests = {}, {}, []
+        server.scrolls, server.scroll_sizes = {}, {}
+        server.fail_aliases_once = server.disconnect_after_alias_once = False
+        server.fail_bulk_once = server.fail_search_once = server.redirect_next = False
+        server.fail_bulk_item_once = None
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        here = Path(__file__).resolve().parents[1]
+        env = dict(os.environ, AMEM_ES_URL=f"http://127.0.0.1:{server.server_port}",
+                   PYTHONDONTWRITEBYTECODE="1", AMEM_AGENT="")
+        env.pop("AMEM_ES_API_KEY", None)
+        command = [str(here / "bin" / "amem")]
+        build = subprocess.run(
+            command + ["index", "rebuild", "--memory-repo", str(self.repo), "--json"],
+            env=env, check=True, text=True, capture_output=True,
+        )
+        self.assertEqual(json.loads(build.stdout)["documents"], 1)
+        sent = next(row["raw"] for row in server.requests if row["path"].endswith("/_bulk"))
+        self.assertNotIn(("# " + marker).encode(), sent)
+        self.assertNotIn("raw_document", json.loads(sent.splitlines()[1]))
+        guard = self.repo.parent / "guard"
+        guard.mkdir()
+        (guard / "sitecustomize.py").write_text(
+            "from pathlib import Path\n"
+            "orig = Path.open\n"
+            "def guarded(self, *a, **kw):\n"
+            "    if self.suffix.lower() == '.md': raise RuntimeError('fixture forbids Markdown opens')\n"
+            "    return orig(self, *a, **kw)\n"
+            "Path.open = guarded\n"
+        )
+        env["PYTHONPATH"] = str(guard)
+        result = subprocess.run(
+            command + ["ask", "断线恢复", "--project", "demo", "--no-llm", "--memory-repo", str(self.repo), "--json"],
+            env=env, check=True, text=True, capture_output=True,
+        )
+        item = json.loads(result.stdout)["evidence"][0]
+        self.assertEqual((item["source"], item["quote"], item["retrieval"]),
+                         (source, "断线恢复沿用原游标。", "elasticsearch"))
+
+    def test_fragment_date_matches_seal_and_scoped_filter(self) -> None:
+        source = self.add_fact("dated-fragment")
+        self.sync_evidence()
+        item = next(row for row in self.documents() if row["path"] == source)
+        with (
+            patch("amem.elastic.enabled", return_value=True),
+            patch("amem.elastic.search", return_value=[dict(item, source_day="2026-01-02"), item]),
+            patch("amem.evidence._read_source", side_effect=AssertionError("unexpected source read")),
+        ):
+            right = index_service.search_indexed(self.repo, "断线恢复", source_day="2026-01-01")
+            self.assertEqual(right[0]["source_day"], "2026-01-01")
+            self.assertEqual(index_service.search_indexed(self.repo, "断线恢复", source_day="2026-01-02"), [])
 
     def test_document_filter_empty_and_literal_ids(self) -> None:
         self.add_fact("known")
@@ -245,6 +321,13 @@ class IndexServiceTests(unittest.TestCase):
         (self.repo / source).write_text("原文已经变化。\n", encoding="utf-8")
         with (
             patch("amem.elastic.enabled", return_value=True),
+            patch("amem.elastic.sync", side_effect=RuntimeError("simulated partial update")) as failed,
+        ):
+            with self.assertRaises(RuntimeError):
+                index_service.sync(self.repo)
+            self.assertEqual(failed.call_args.args[0], [])
+        with (
+            patch("amem.elastic.enabled", return_value=True),
             patch("amem.elastic.search", return_value=[document]),
         ):
             stale_entries = store.search_memory(
@@ -314,6 +397,10 @@ class IndexServiceTests(unittest.TestCase):
         self.assertFalse(is_error)
         self.assertEqual(payload["count"], 0)
         self.assertEqual(search.call_args.kwargs["tags"], ("deploy", "backend"))
+
+    def test_index_status_is_read_only_on_empty_vault(self) -> None:
+        self.assertEqual(index_service.status(self.repo)["documents"], 0)
+        self.assertFalse((self.repo / ".amem").exists())
 
     def test_index_cli_status_and_legacy_exam_help(self) -> None:
         self.add_fact("explicit-index")
