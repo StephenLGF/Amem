@@ -158,6 +158,7 @@ Agent 日常写入请优先使用：amem submit --file - （kind=learn，带 evi
 
 用法：
   amem distill list [--project 项目] [--date YYYY-MM-DD] [--limit 20] [--offset 0] [--json]
+  amem distill SOURCE_ID [--memory-repo DIR] [--json]
   amem distill [--limit N] [--project 项目] [--status] [--memory-repo DIR] [--json]
 """,
     "index": """amem index - 显式回填、同步并查看本地正式证据检索索引
@@ -438,7 +439,7 @@ def _cmd_distill_list(argv: list[str]) -> int:
         print(json.dumps(result, ensure_ascii=False))
     else:
         for row in result["sources"]:
-            print(f"{row['source_day'] or '-'}  {row['project'] or '-'}  {row['path']}  attempts={row['attempts']}")
+            print(f"{row['source_day'] or '-'}  {row['project'] or '-'}  {row['source_id'] or '-'}  {row['path']}  attempts={row['attempts']}")
         print(f"本页 {result['count']} 项，共 {result['total']} 项（offset={result['offset']}）；只读。")
     return 0
 
@@ -460,6 +461,7 @@ def _cmd_knowledge(command: str, argv: list[str]) -> int:
         parser.add_argument("--limit", type=int, default=3 if command == "distill" else 8)
     if command == "distill":
         parser.add_argument("--status", action="store_true")
+        parser.add_argument("source_id", nargs="?")
     if command == "ask":
         parser.add_argument("query")
         parser.add_argument("--tag", "--tags", dest="tags", action="append", default=[],
@@ -481,7 +483,23 @@ def _cmd_knowledge(command: str, argv: list[str]) -> int:
     if command == "ingest":
         result = ingest_file(args.path, args.project, repo, agent=args.agent)
     elif command == "distill":
-        result = queue_status(repo, args.project, args.limit) if args.status else distill(repo, args.limit, args.project)
+        if args.source_id:
+            if args.status:
+                parser.error("source_id 不能与 --status 同用")
+            import sqlite3
+            from amem.knowledge import _read_index
+            from amem.source_id import exact_path
+            try:
+                with _read_index(repo) as db:
+                    source_path, fingerprint = exact_path(repo, db.execute("SELECT path, state, project, fingerprint FROM source"),
+                                             args.source_id, args.project)
+            except sqlite3.Error:
+                parser.error("无法读取待提炼索引")
+            except ValueError as exc:
+                parser.error(str(exc))
+            result = distill(repo, 1, args.project, source_path=source_path, expected_fingerprint=fingerprint)
+        else:
+            result = queue_status(repo, args.project, args.limit) if args.status else distill(repo, args.limit, args.project)
     else:
         result = answer(args.query, repo=repo, keywords=args.keywords, project=args.project,
                         limit=args.limit, use_model=_ask_uses_model(args.llm, args.no_llm),

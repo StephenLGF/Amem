@@ -1523,7 +1523,8 @@ def _incremental_source_results(repo: Path, rows: list[sqlite3.Row], completion,
 def distill(repo: Path, limit: int | None = 3, project: str = "", *,
             oldest: bool = False, include_details: bool = False,
             since: str = "", before: str = "", completion=None, concurrency: int = 1,
-            source_path: str = "", backend: str = "model", ingested_only: bool = False) -> dict:
+            source_path: str = "", backend: str = "model", ingested_only: bool = False,
+            expected_fingerprint: str = "") -> dict:
     from amem.pipeline_log import record_event
 
     scope = _INGEST_PATH_SQL if ingested_only else "1"
@@ -1539,10 +1540,12 @@ def distill(repo: Path, limit: int | None = 3, project: str = "", *,
     with _index(repo) as db:
         rows = db.execute(
             f"""SELECT * FROM source WHERE state='pending' AND (?='' OR project=?)
-                AND source_day>=? AND (?='' OR source_day<?) AND (?='' OR path=?) AND {scope}
+                AND source_day>=? AND (?='' OR source_day<?) AND (?='' OR path=?)
+                AND (?='' OR fingerprint=?) AND {scope}
                 ORDER BY (path GLOB 'sessions/inputs/high-*.md' AND attempts<2) DESC,
                          attempts,rowid {order} LIMIT ?""",
-            (project, project, since, before, before, source_path, source_path, -1 if limit is None else limit),
+            (project, project, since, before, before, source_path, source_path, expected_fingerprint, expected_fingerprint,
+             -1 if limit is None else limit),
         ).fetchall()
     completed = prepared_candidates = 0
     errors = []
@@ -1627,7 +1630,8 @@ def claim_daily_history_attempt(repo: Path, day: str) -> bool:
 
 def pending_source_page(repo: Path, *, project: str = "", source_day: str = "",
                         limit: int = 20, offset: int = 0) -> dict:
-    """Read only registered queue metadata; never discover or open source files."""
+    """Read registered queue metadata plus bounded native IDs from archive headers."""
+    from amem.source_id import source_id
     if type(limit) is not int or not 1 <= limit <= 100:
         raise ValueError("limit 必须在 1–100 之间")
     if type(offset) is not int or not 0 <= offset <= 2**63 - 1:
@@ -1656,10 +1660,12 @@ def pending_source_page(repo: Path, *, project: str = "", source_day: str = "",
             (*parameters, limit, offset),
         ).fetchall()
     return {**result, "total": total, "count": len(rows), "has_more": offset + len(rows) < total,
-            "sources": [dict(row) for row in rows]}
+            "sources": [dict(row, source_id=source_id(repo, row["path"])) for row in rows]}
 
 
 def queue_status(repo: Path, project: str, limit: int) -> dict:
+    from amem.source_id import source_id
+
     with _index(repo) as db:
         counts = dict(db.execute("SELECT state, COUNT(*) FROM source WHERE (?='' OR project=?) GROUP BY state", (project, project)))
         rows = db.execute(
@@ -1673,6 +1679,7 @@ def queue_status(repo: Path, project: str, limit: int) -> dict:
             )
         }
         for item in sources:
+            item["source_id"] = source_id(repo, item["path"])
             record = audit.get(item["path"]) if item["state"] == "skipped" else None
             if record is not None:
                 item.update(reason=record["reason"], rule=record["rule"])
