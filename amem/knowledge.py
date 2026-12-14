@@ -1625,6 +1625,40 @@ def claim_daily_history_attempt(repo: Path, day: str) -> bool:
         return db.execute("INSERT OR IGNORE INTO maintenance_history(day) VALUES(?)", (day,)).rowcount == 1
 
 
+def pending_source_page(repo: Path, *, project: str = "", source_day: str = "",
+                        limit: int = 20, offset: int = 0) -> dict:
+    """Read only registered queue metadata; never discover or open source files."""
+    if type(limit) is not int or not 1 <= limit <= 100:
+        raise ValueError("limit 必须在 1–100 之间")
+    if type(offset) is not int or not 0 <= offset <= 2**63 - 1:
+        raise ValueError("offset 必须是非负整数")
+    result = {"total": 0, "count": 0, "limit": limit, "offset": offset,
+              "has_more": False, "sources": []}
+    if not (repo / ".amem" / "knowledge.sqlite3").is_file():
+        return result
+    clauses = ["state='pending'"]
+    parameters = []
+    if project:
+        clauses.append("project=?")
+        parameters.append(project)
+    if source_day:
+        clauses.append("source_day=?")
+        parameters.append(source_day)
+    where = " WHERE " + " AND ".join(clauses)
+    with _read_index(repo) as db:
+        db.execute("BEGIN")
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='source'").fetchone():
+            return result
+        total = db.execute("SELECT COUNT(*) FROM source" + where, parameters).fetchone()[0]
+        rows = db.execute(
+            "SELECT path,project,source_day,state,attempts,next_offset FROM source" + where
+            + " ORDER BY source_day DESC,path LIMIT ? OFFSET ?",
+            (*parameters, limit, offset),
+        ).fetchall()
+    return {**result, "total": total, "count": len(rows), "has_more": offset + len(rows) < total,
+            "sources": [dict(row) for row in rows]}
+
+
 def queue_status(repo: Path, project: str, limit: int) -> dict:
     with _index(repo) as db:
         counts = dict(db.execute("SELECT state, COUNT(*) FROM source WHERE (?='' OR project=?) GROUP BY state", (project, project)))

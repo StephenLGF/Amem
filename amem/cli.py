@@ -155,6 +155,7 @@ Agent 日常写入请优先使用：amem submit --file - （kind=learn，带 evi
     "distill": """amem distill - 将待提炼资料变成待考试候选；模型产物不直接写正式索引
 
 用法：
+  amem distill list [--project 项目] [--date YYYY-MM-DD] [--limit 20] [--offset 0] [--json]
   amem distill [--limit N] [--project 项目] [--status] [--memory-repo DIR] [--json]
 """,
     "index": """amem index - 显式回填、同步并查看本地正式证据检索索引
@@ -170,7 +171,7 @@ Agent 日常写入请优先使用：amem submit --file - （kind=learn，带 evi
     "exam": """amem exam - 候选知识独立考试、显式晋级与复考
 
 用法：
-  amem exam list [--project 项目] [--status 状态] [--include-promoted] [--limit N]
+  amem exam list [--project 项目] [--status 状态] [--include-promoted] [--limit N] [--offset N]
                  [--memory-repo DIR] [--json]
   amem exam run ID [--project 项目] [--memory-repo DIR] [--json]
   amem exam show ID [--memory-repo DIR] [--json]
@@ -410,7 +411,38 @@ def _ask_uses_model(force_model: bool, force_local: bool) -> bool:
     return model_configured()
 
 
+def _cmd_distill_list(argv: list[str]) -> int:
+    from datetime import date
+    from amem.knowledge import pending_source_page
+    from amem.store import resolve_memory_repo
+
+    parser = argparse.ArgumentParser(prog="amem distill list", description="只读列出已登记的待提取资料")
+    parser.add_argument("--project", default="", help="精确项目名")
+    parser.add_argument("--date", default="", help="登记日期 YYYY-MM-DD")
+    parser.add_argument("--limit", type=int, default=20, help="每页 1–100 项，默认 20")
+    parser.add_argument("--offset", type=int, default=0, help="跳过前 N 项，默认 0")
+    parser.add_argument("--memory-repo")
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        if args.date and date.fromisoformat(args.date).isoformat() != args.date:
+            raise ValueError("--date 需要 YYYY-MM-DD")
+        result = pending_source_page(resolve_memory_repo(args.memory_repo), project=args.project,
+                                     source_day=args.date, limit=args.limit, offset=args.offset)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False))
+    else:
+        for row in result["sources"]:
+            print(f"{row['source_day'] or '-'}  {row['project'] or '-'}  {row['path']}  attempts={row['attempts']}")
+        print(f"本页 {result['count']} 项，共 {result['total']} 项（offset={result['offset']}）；只读。")
+    return 0
+
+
 def _cmd_knowledge(command: str, argv: list[str]) -> int:
+    if command == "distill" and argv[:1] == ["list"]:
+        return _cmd_distill_list(argv[1:])
     from amem.knowledge import answer, distill, ingest_file, queue_status
     from amem.store import resolve_memory_repo
 

@@ -207,7 +207,8 @@ def _read_regular_source(repo: Path, relative: object, fingerprint: object) -> s
         raise _SourceError("source_encoding_error") from exc
 
 
-def _inspect_candidate(repo: Path, candidate: dict, source: Optional[dict]) -> dict:
+def _inspect_candidate(repo: Path, candidate: dict, source: Optional[dict], *,
+                       verify_original: bool = True) -> dict:
     """Return an eligibility decision and, only when eligible, the source text."""
     status = candidate.get("status")
     if status not in EXAMINABLE_STATUSES:
@@ -237,6 +238,8 @@ def _inspect_candidate(repo: Path, candidate: dict, source: Optional[dict]) -> d
         return {"ok": False, "reason": "source_fingerprint_mismatch"}
     if source.get("state") not in CURRENT_SOURCE_STATES:
         return {"ok": False, "reason": "source_state_requires_manual_review"}
+    if not verify_original:
+        return {"ok": True, "reason": ""}
     try:
         text = _read_regular_source(repo, source_path, fingerprint)
     except _SourceError as exc:
@@ -400,18 +403,23 @@ def list_candidates(
     status: Optional[str] = AWAITING_EXAM,
     limit: Optional[int] = 100,
     include_promoted: bool = False,
-) -> list:
+    *, offset: int = 0, metadata_page: bool = False,
+) -> list | dict:
     """List prepared candidates with read-only eligibility and latest results."""
     if not isinstance(project, str) or (status is not None and not isinstance(status, str)):
         raise CandidateExamError("项目或状态筛选条件无效")
     if limit is not None and (type(limit) is not int or not 0 <= limit <= 500):
         raise CandidateExamError("limit 必须是 0–500 的整数或 None")
-    if limit == 0:
+    if type(offset) is not int or not 0 <= offset <= 2**63 - 1:
+        raise CandidateExamError("offset 必须是非负整数")
+    if limit == 0 and not metadata_page:
         return []
+    empty = {"total": 0, "count": 0, "offset": offset, "limit": limit,
+             "has_more": False, "candidates": []} if metadata_page else []
     root = Path(repo).expanduser().resolve()
     database = root / ".amem" / "knowledge.sqlite3"
     if not database.is_file():
-        return []
+        return empty
     clauses = []
     parameters = []
     if project:
@@ -429,20 +437,21 @@ def list_candidates(
     elif status:
         clauses.append("status=?")
         parameters.append(status)
-    sql = "SELECT " + _CANDIDATE_COLUMNS + " FROM prepared_candidate"
-    if clauses:
-        sql += " WHERE " + " AND ".join(clauses)
-    sql += " ORDER BY created_at DESC,id LIMIT ?"
-    parameters.append(-1 if limit is None else limit)
+    where = " WHERE " + " AND ".join(clauses) if clauses else ""
+    sql = ("SELECT " + _CANDIDATE_COLUMNS + " FROM prepared_candidate" + where
+           + " ORDER BY created_at DESC,id LIMIT ? OFFSET ?")
     with _read_index(root) as db:
         if not _table_exists(db, "prepared_candidate"):
-            return []
-        raw_rows = db.execute(sql, tuple(parameters)).fetchall()
+            return empty
+        if metadata_page:
+            db.execute("BEGIN")
+            total = db.execute("SELECT COUNT(*) FROM prepared_candidate" + where, parameters).fetchone()[0]
+        raw_rows = db.execute(sql, (*parameters, -1 if limit is None else limit, offset)).fetchall()
         rows = [_as_dict(row) for row in raw_rows]
         results = []
         for row in rows:
             source = _source_row(db, row.get("source_path"))
-            inspection = _inspect_candidate(root, row, source)
+            inspection = _inspect_candidate(root, row, source, verify_original=not metadata_page)
             latest = _latest_receipt(db, row["id"])
             results.append({
                 key: row.get(key) for key in (
@@ -458,8 +467,32 @@ def list_candidates(
                 "latest_receipt_id": latest.get("id") if latest else None,
                 "latest_outcome": latest.get("outcome") if latest else None,
                 "latest_reason": latest.get("reason") if latest else None,
-                "valid_pass": valid_receipt(db, row, repo=root) is not None,
             })
+            if metadata_page:
+                candidate_matches = bool(inspection["ok"] and latest and
+                    latest["outcome"] == "passed" and valid_receipt(db, row) is not None)
+                if not inspection["ok"]:
+                    phase = "review_required"
+                elif not latest:
+                    phase = "not_examined"
+                elif latest["outcome"] == "manual_review":
+                    phase = "review_required"
+                elif latest["outcome"] != "passed":
+                    phase = "exam_failed" if latest["reason"] == "not_explicit_pass" else "pending_review"
+                elif not candidate_matches:
+                    phase = "invalid_pass"
+                else:
+                    phase = "pass_recorded_unverified"
+                results[-1].update(
+                    queue_state=phase, source_verified=False,
+                    receipt_matches_metadata=candidate_matches,
+                    valid_pass=None if candidate_matches else False,
+                )
+            else:
+                results[-1]["valid_pass"] = valid_receipt(db, row, repo=root) is not None
+        if metadata_page:
+            return {"total": total, "count": len(results), "offset": offset, "limit": limit,
+                    "has_more": offset + len(results) < total, "candidates": results}
         return results
 
 

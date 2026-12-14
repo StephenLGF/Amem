@@ -152,7 +152,11 @@ class CandidateRecheckTest(unittest.TestCase):
         code, listed = self._invoke(["list"])
         self.assertEqual(code, 0)
         self.assertEqual(listed["count"], 1)
-        self.assertTrue(listed["candidates"][0]["valid_pass"])
+        row = listed["candidates"][0]
+        self.assertTrue(row["receipt_matches_metadata"])
+        self.assertEqual(row["queue_state"], "pass_recorded_unverified")
+        self.assertIsNone(row["valid_pass"])
+        self.assertFalse(row["source_verified"])
         code, shown = self._invoke(["show", candidate["id"]])
         self.assertEqual(code, 0)
         self.assertEqual(len(shown["receipts"]), 1)

@@ -56,7 +56,8 @@ def build_parser() -> argparse.ArgumentParser:
     listed.add_argument("--status", default=AWAITING_EXAM, help="候选状态筛选，默认 awaiting_exam")
     listed.add_argument("--include-promoted", action="store_true", help="同时包含 promoted/admitted 候选")
     listed.add_argument("--all", action="store_true", help="不按状态筛选（显式查看全部候选）")
-    listed.add_argument("--limit", type=int, default=100, help="最多返回数量，0–500，默认 100")
+    listed.add_argument("--limit", type=int, default=20, help="每页最多 0–500 项，默认 20")
+    listed.add_argument("--offset", type=int, default=0, help="跳过前 N 项，默认 0")
 
     for action, help_text in (
         ("run", "对一项候选执行三次独立模型调用；不晋级"),
@@ -108,7 +109,7 @@ def _json_print(result: dict) -> None:
 
 def _print_candidate(item: dict) -> None:
     reason = item.get("latest_reason") or item.get("review_reason") or "-"
-    outcome = item.get("latest_outcome") or "not_examined"
+    outcome = item.get("queue_state") or item.get("latest_outcome") or "not_examined"
     print(
         f"{item['id']}  {item.get('status', '-')}  {outcome}  "
         f"project={item.get('project') or '-'}  reason={reason}"
@@ -121,7 +122,7 @@ def _print_result(action: str, result: dict) -> None:
             print("没有匹配候选。")
         for item in result["candidates"]:
             _print_candidate(item)
-        print(f"共 {result['count']} 项；仅查看，不执行晋级。")
+        print(f"本页 {result['count']} 项，共 {result['total']} 项（offset={result['offset']}）；仅查询元数据，不核验原文、不晋级。")
         return
     if action == "show":
         print(json.dumps(result, ensure_ascii=False, indent=2))
@@ -191,14 +192,15 @@ def main(argv=None, *, completion=None) -> int:
         if action == "list":
             if type(args.limit) is not int or not 0 <= args.limit <= 500:
                 raise ValueError("--limit 必须是 0–500 的整数")
-            candidates = list_candidates(
+            page = list_candidates(
                 Path(repo),
                 project=args.project,
                 status=None if args.all else args.status,
                 limit=args.limit,
                 include_promoted=bool(args.include_promoted or args.all),
+                offset=args.offset, metadata_page=True,
             )
-            result = {"ok": True, "action": "list", "count": len(candidates), "candidates": candidates}
+            result = {"ok": True, "action": "list", **page}
         elif action == "run":
             result = {
                 **run_exam(repo, args.candidate_id, project=args.project, completion=completion),
