@@ -2,8 +2,8 @@
 
 Every agent write goes through one JSON object and one schema.  Validation happens
 before any storage call, so an invalid request cannot leave a partial note behind.
-Valid requests are handed to the existing daily/docs/memory helpers, which keep the
-stable-key upsert and Git-history behaviour used by the rest of amem.
+Direct event and asset submissions retain their existing writers. Reusable
+conclusions and explicitly inferred material go to the prepared stage.
 """
 
 from __future__ import annotations
@@ -16,11 +16,7 @@ from typing import Any
 
 from amem.docs_index import DOC_KINDS
 from amem.store import (
-    _RepoLock,
-    atomic_write_text,
     log_daily_progress,
-    project_slug,
-    remember_fact,
     resolve_memory_repo,
 )
 
@@ -39,9 +35,10 @@ _COMMON_FIELDS = (
     "evidence",
     "source",
     "workspace",
+    "claim_kind",
 )
 _KIND_FIELDS = {
-    "daily": ("status", "date"),
+    "daily": ("status", "date", "priority"),
     "doc": ("location", "role", "doc_kind", "body", "aliases", "extra_links", "commit"),
     "learn": ("before", "section", "date", "body", "scope", "commit"),
     "remember": ("section", "before", "body", "scope", "commit"),
@@ -142,6 +139,13 @@ SUBMISSION_SCHEMA: dict[str, Any] = {
         },
         "source": {"type": "string", "description": "可选来源说明（讨论、评审、排查记录等）。"},
         "workspace": {"type": "string", "description": "可选工作区路径。"},
+        "claim_kind": {
+            "type": "string",
+            "enum": ["inferred"],
+            "description": "仅可声明 inferred，强制暂存；不提供自声明的正式准入。",
+        },
+        "priority": {"type":"string", "enum":["normal","high"],
+                     "description":"daily 对话收录优先级，high 需附 session 证据。"},
         "status": {
             "type": "string",
             "enum": list(DAILY_STATUSES),
@@ -297,6 +301,12 @@ def validate_submission(payload: Any) -> dict[str, Any]:
     if kind:
         normalized["kind"] = kind
 
+    if "claim_kind" in payload:
+        if payload["claim_kind"] == "inferred":
+            normalized["claim_kind"] = "inferred"
+        else:
+            errors.append("字段 claim_kind 仅允许 inferred（只降级为预备候选）")
+
     required_kind = _REQUIRED_KIND.get(kind, ())
     for field in required_kind:
         if field == "status":
@@ -451,6 +461,15 @@ def validate_submission(payload: Any) -> dict[str, Any]:
         else:
             normalized["commit"] = False
 
+    if kind == "daily" and "priority" in payload:
+        priority = payload["priority"]
+        if priority not in ("normal", "high"):
+            errors.append("priority 仅支持 normal 或 high")
+        elif priority == "high" and not any(e["type"] == "session" for e in evidence):
+            errors.append("高优对话必须附 session 证据")
+        else:
+            normalized["priority"] = priority
+
     if errors:
         raise SubmissionError(errors, example_for(kind or "daily"))
     normalized["evidence"] = evidence
@@ -471,22 +490,18 @@ def _body_with_evidence(body: str | None, evidence: list[dict[str, str]]) -> str
     return body.strip() + "\n\n## 证据\n\n" + "\n".join(lines)
 
 
-def _ensure_memory_file(repo: Path) -> None:
-    """Create the minimal MEMORY.md required by remember_fact for a fresh vault."""
-    memory_file = repo / "MEMORY.md"
-    if memory_file.is_file():
-        return
-    with _RepoLock(repo):
-        if not memory_file.is_file():
-            repo.mkdir(parents=True, exist_ok=True)
-            atomic_write_text(memory_file, "# Memory\n\n## 索引\n\n")
-
-
 def submit_memory(payload: Any, *, memory_repo: Path | str | None = None) -> dict[str, Any]:
-    """Validate one agent submission, then write through the existing storage APIs."""
+    """Validate and route one agent submission to its permitted storage tier."""
     normalized = validate_submission(payload)
     kind = normalized["kind"]
     repo = resolve_memory_repo(memory_repo)
+    if kind in {"learn", "remember"} or normalized.get("claim_kind") == "inferred":
+        from amem.candidate_stage import stage_submission
+
+        # A legacy commit request cannot commit or formally admit a staged fact.
+        prepared = {name: value for name, value in normalized.items() if name != "commit"}
+        return stage_submission(repo, prepared)
+
     source = _source_with_evidence(normalized.get("source"), normalized["evidence"])
     body = _body_with_evidence(normalized.get("body"), normalized["evidence"])
     agent = normalized["agent"]
@@ -496,6 +511,24 @@ def submit_memory(payload: Any, *, memory_repo: Path | str | None = None) -> dic
     summary = normalized["summary"]
     workspace = normalized.get("workspace") or None
     commit = bool(normalized.get("commit", False))
+
+    priority = normalized.get("priority", "normal")
+    intake = {}
+    if priority == "high":
+        from amem.knowledge import ingest_session
+        from amem.confirmations import apply_reply
+        refs = [e["ref"] for e in normalized["evidence"] if e["type"] == "session"]
+        if any(ref.startswith("confirmation/") for ref in refs):
+            if (agent != "openclaw" or len(refs) != 1
+                    or not re.fullmatch(r"confirmation/[0-9a-f]{32}", refs[0])):
+                raise ValueError("无法匹配确认对话")
+            choice = {"旧":"old", "新":"new", "并存":"both"}.get(summary)
+            ack = apply_reply(repo, {"id": refs[0].split("/")[1], "choice":choice})
+            intake["pending"] = ack["pending"]
+            summary = "用户确认：" + summary + ("（其余关联项待复核）" if ack["pending"] else "")
+        else:
+            intake["session"] = ingest_session(repo, agent, project, key, title, summary, refs)
+        intake["priority"] = priority
 
     if kind == "daily":
         result = log_daily_progress(
@@ -530,45 +563,13 @@ def submit_memory(payload: Any, *, memory_repo: Path | str | None = None) -> dic
             memory_repo=repo,
             commit=commit,
         )
-    elif kind == "learn":
-        _ensure_memory_file(repo)
-        result = remember_fact(
-            title,
-            summary,
-            topic="learnings",
-            section=normalized.get("section") or "工程实践与协作纠偏",
-            before=normalized["before"],
-            workspace=workspace,
-            scope=normalized.get("scope") or (f"项目 {project}" if project else "跨项目通用"),
-            agent=agent,
-            source=source,
-            body=body,
-            key=key,
-            date=normalized.get("date"),
-            memory_repo=repo,
-            commit=commit,
-        )
-    else:
-        _ensure_memory_file(repo)
-        topic = f"projects/{project_slug(project) or 'general'}"
-        result = remember_fact(
-            title,
-            summary,
-            topic=topic,
-            section=normalized["section"],
-            before=normalized.get("before"),
-            workspace=workspace,
-            scope=normalized.get("scope"),
-            agent=agent,
-            source=source,
-            body=body,
-            key=key,
-            memory_repo=repo,
-            commit=commit,
-        )
-
     merged = dict(result)
+    merged.update(intake)
     merged["submission_kind"] = kind
     merged["submitted_key"] = key
     merged["evidence"] = normalized["evidence"]
+    from amem.pipeline_log import record_event
+    record_event(repo, "submit", agent=agent, project=project, source=f"{kind}:{project}:{key}",
+                 source_day=normalized.get("date", ""), backend="manual",
+                 outcome="direct_written", count=1)
     return merged

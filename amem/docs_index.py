@@ -288,6 +288,10 @@ def register_doc(
             memory_repo=repo,
         )
         daily_path = activity["path"]
+    from amem.pipeline_log import record_event
+    record_event(repo, "admit", agent=agent, project=proj or "", source=f"doc:{stable_key or norm_loc}",
+                 source_day=today, backend="manual", outcome="direct_written" if index_changed else "no_new",
+                 count=int(index_changed))
     return {
         "index_path": str(idx_path),
         "daily_path": daily_path,
@@ -321,6 +325,32 @@ def _match_query(haystack: str, query: str) -> bool:
     return bool(s_terms) and all(t in low_stripped for t in s_terms)
 
 
+def _has_document_highlights(line: str, note_path: Path | None) -> bool:
+    # A locator is an asset, not evidence for a factual answer.
+    desc = line.partition("** ·")[2].split(" `[", 1)[0]
+    desc = desc.rsplit(" — ", 1)[-1].split(" · [[projects/", 1)[0].strip() if " — " in desc else ""
+    placeholder = re.compile(r"^(?:暂无(?:要点|摘要)?|无(?:要点|摘要)?|待补充|N/?A|TBD|[-—–…]+)[。.]?$", re.I)
+    if len(desc) >= 4 and not placeholder.fullmatch(desc):
+        return True
+    if note_path is None or not note_path.is_file():
+        return False
+    try:
+        with note_path.open(encoding="utf-8", errors="replace") as stream:
+            text = stream.read(16384)
+    except OSError:
+        return False
+    if text.startswith("---\n"):
+        _, sep, text = text[4:].partition("\n---\n")
+        if not sep:
+            return False
+    for line in text.splitlines():
+        clean = line.strip().lstrip("-* ").strip()
+        if (len(clean) >= 6 and not clean.startswith(("#", ">", "[[", "http://", "https://", "来源："))
+                and not placeholder.fullmatch(clean)):
+            return True
+    return False
+
+
 def search_docs(
     *,
     query: str = "",
@@ -329,6 +359,7 @@ def search_docs(
     project: str = "",
     limit: int = 20,
     memory_repo: Path | str | None = None,
+    evidence_only: bool = False,
 ) -> dict[str, Any]:
     repo = resolve_memory_repo(memory_repo)
     idx_path = docs_index_path(repo)
@@ -375,6 +406,11 @@ def search_docs(
 
         note_m = re.search(r"\[\[(docs/refs/[^\]]+)\]\]", stripped)
         note_path = (repo / f"{note_m.group(1)}.md") if note_m else None
+        if note_path and (note_path.resolve() != note_path.absolute()
+                          or not note_path.resolve().is_relative_to(repo.resolve() / "docs" / "refs")):
+            note_path = None
+        if evidence_only and not _has_document_highlights(stripped, note_path):
+            continue
         haystack = current_section + " " + stripped
         matched = _match_query(haystack, query)
         if not matched and note_path and note_path.is_file():

@@ -29,12 +29,19 @@ SERVER_INSTRUCTIONS = (
     "evidence:[{type:'commit'|'doc'|'pr'|'session'|'task'|'file', ref}], ...}. "
     "The same object works with CLI `amem submit --file PATH|-`; both share one schema and validate before writing. "
     "Kind requirements: daily also needs status done|doing|blocked; doc needs location/role and a structured body for prd|ref; "
-    "learn needs before; remember needs section. Stable key updates in place and evidence is preserved. "
+    "learn needs before; remember needs section. Observed daily/doc records can be recorded directly. Inferred work, learn and remember become unexamined candidates. Use claim_kind=inferred to stage a daily/doc inference. "
     "Tracks three pillars: (1) What the user READ (external PRDs/specs -> memory_submit kind='doc' role='prd'|'ref' with structured body in docs/refs/); "
     "(2) What the user DID (code commits/diffstats + authored docs/tables/PRs -> memory_submit kind='daily' & kind='doc' role='output'); "
     "(3) What the user LEARNED (corrections from discussions/reviews -> memory_submit kind='learn' with before/summary; "
     "project feature specs -> memory_submit kind='remember' section='<feature>', evergreen & Git-tracked, never linking to daily/). "
-    "Legacy tools memory_save/daily_log/docs_register remain for compatibility, but are no longer the recommended agent write path. "
+    "memory_query is read-only and starts with deposited evidence. "
+    "On a gap it may read scoped code or one requirement/design document preauthorized by the user, without publishing. "
+    "use_model=true can synthesize from deposited results; fallback code/doc excerpts are returned separately. "
+    "Legacy auto_acquire and PR/card/history lookups are disabled. "
+    "Source-owning agents should deposit evidence using amem ingest or amem submit. "
+    "For normal questions use memory_query. If official evidence is missing, AMem may return a local prepared-library "
+    "reference clearly marked unexamined, without promoting it or sending its contents to the model. "
+    "Legacy tools memory_save/daily_log/docs_register remain for compatibility. "
     "Always call docs_search first when asked where a doc/PRD/table/PR is. Never store secrets."
 )
 
@@ -46,7 +53,7 @@ TOOLS: list[dict[str, Any]] = [
             "agent, project, key, title, summary, and at least one evidence {type,ref}. Shared schema with "
             "`amem submit --file`; validation runs before any write and invalid requests are never partially persisted. "
             "Kind extras: daily status=done|doing|blocked; doc location+role (prd/ref need structured body); learn before; "
-            "remember section. Stable key updates in place and preserves evidence. "
+            "remember section. Learn/remember and claim_kind=inferred go to prepared candidate storage, never directly to the formal index. "
             "Legacy daily_log/docs_register/memory_save remain for compatibility."
         ),
         "inputSchema": SUBMISSION_SCHEMA,
@@ -56,7 +63,7 @@ TOOLS: list[dict[str, Any]] = [
         "name": "memory_search",
         "description": (
             "Search the shared Obsidian vault across curated memory (MEMORY.md/projects), daily notes, "
-            "parent sessions, archived conversation history, and TB task notes."
+            "parent sessions, archived conversation history, and TB task notes. This is a raw scoped search; for an official-first answer, use memory_query."
         ),
         "inputSchema": {
             "type": "object",
@@ -76,7 +83,16 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "memory_query",
-        "description": "Search local evidence immediately. Set use_model=true only when amem should compose an answer. Supports explicit read-only Git, Gitee PR, and Tomato lookups.",
+        "description": (
+            "Search formal knowledge first. On a miss, matching prepared evidence is returned locally with "
+            "knowledge_tier=prepared and verified=false; this does not promote it or write anything. "
+            "Read-only, deposited evidence first; on a gap optionally read one preauthorized repository's code "
+            "or one preauthorized requirement/design document, without writes or ingestion. "
+            "Send code/doc material deliberately via an explicit Agent submission if it should be retained. "
+            "The configured model composes only from deposited material. Legacy auto_acquire and PR/card/history "
+            "lookup parameters cannot enable broad acquisition. "
+            "Submit new material using amem ingest or amem submit."
+        ),
         "inputSchema": {
             "type": "object",
             "required": ["query"],
@@ -86,17 +102,18 @@ TOOLS: list[dict[str, Any]] = [
                 "project": {"type": "string"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 30, "default": 8},
                 "use_model": {"type": "boolean", "default": False},
-                "repo": {"type": "string"},
-                "commit": {"type": "string"},
-                "branch": {"type": "string"},
-                "pr": {"type": "string"},
-                "pr_repo": {"type": "string"},
-                "card": {"type": "string"},
-                "profile": {"type": "string"}
+                "auto_acquire": {
+                    "type": "boolean", "default": False,
+                    "description": "Deprecated compatibility parameter. Both values are ignored; no source acquisition or writes.",
+                },
+                "repo": {"type": "string", "description": "Exact local Git root already approved in AMEM_QUERY_CODE_ROOTS; code-only gap fallback."},
+                "document": {"type": "string", "description": "Exact Feishu/Lark requirement/design document URL preapproved in AMEM_QUERY_DOCUMENTS."},
+                **{name: {"type": "string", "description": "Deprecated; ignored without performing a live lookup."}
+                   for name in ("commit", "branch", "pr", "pr_repo", "card", "profile")}
             },
             "additionalProperties": False
         },
-        "annotations": {"readOnlyHint": True}
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": True}
     },
     {
         "name": "memory_save",
@@ -301,7 +318,6 @@ def call_tool(name: str, arguments: dict[str, Any] | None, memory_repo: Path) ->
         ), False
     if name == "memory_query":
         from amem.knowledge import answer
-        from amem.live_evidence import collect_live
 
         query = args.get("query")
         if not isinstance(query, str) or not query.strip():
@@ -309,17 +325,17 @@ def call_tool(name: str, arguments: dict[str, Any] | None, memory_repo: Path) ->
         limit = args.get("limit", 8)
         if type(limit) is not int or not 1 <= limit <= 30:
             raise ValueError("limit 取值 1–30")
-        live_fields = ("repo", "commit", "branch", "pr", "pr_repo", "card", "profile")
-        live = collect_live(**{field: str(args.get(field) or "") for field in live_fields})
+        use_model = args.get("use_model", False) is True
         return answer(
             query, repo=memory_repo, keywords=str(args.get("keywords") or ""),
             project=str(args.get("project") or ""), limit=limit,
-            use_model=args.get("use_model", False) is True, live=live,
+            use_model=use_model, prefer_local_daily=True, auto_acquire=False,
+            code_repo=str(args.get("repo") or ""), document=str(args.get("document") or ""),
         ), False
     if name == "memory_save":
-        return remember_fact(
-            str(args.get("title") or ""),
-            str(args.get("summary") or ""),
+        from amem.candidate_stage import stage_legacy_note
+        return stage_legacy_note(
+            kind="remember", title=str(args.get("title") or ""), summary=str(args.get("summary") or ""),
             topic=args.get("topic"),
             section=args.get("section"),
             before=args.get("before"),
@@ -354,7 +370,8 @@ def call_tool(name: str, arguments: dict[str, Any] | None, memory_repo: Path) ->
             "content": path.read_text(encoding="utf-8") if exists else "",
         }, False
     if name == "memory_promote":
-        return promote_note(
+        from amem.candidate_stage import stage_promotion
+        return stage_promotion(
             str(args.get("note_ref") or ""),
             summary=args.get("summary"),
             topic=args.get("topic"),
@@ -443,7 +460,9 @@ def handle_message(message: dict[str, Any], memory_repo: Path) -> dict[str, Any]
     if method == "ping":
         return {"jsonrpc": "2.0", "id": msg_id, "result": {}}
     if method == "tools/list":
-        return {"jsonrpc": "2.0", "id": msg_id, "result": {"tools": TOOLS}}
+        return {"jsonrpc": "2.0", "id": msg_id, "result": {
+            "tools": [tool for tool in TOOLS if tool["name"] != "history_sync"],
+        }}
     if method == "tools/call":
         tool_name = params.get("name")
         tool_args = params.get("arguments")

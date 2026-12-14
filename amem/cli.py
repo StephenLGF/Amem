@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -18,51 +19,11 @@ from amem.store import (
     search_memory,
 )
 
-USAGE = """amem - 个人记忆体外扩展（跨 Agent Obsidian 知识库 CLI，默认仓库 ~/agent-memory）
+# USAGE 由文件末尾的命令表渲染生成（见 _render_usage），帮助与分发保持同源。
 
-【零、Agent 统一写入（推荐）】
-  amem submit          从 JSON 文件或 stdin 提交一条带证据的记忆（daily/doc/learn/remember）
-                       共享 schema 校验，校验通过后复用现有存储；合法提交按稳定 key 原地更新
-                       用法：amem submit --file PATH|- [--json] [--memory-repo DIR]
-                       示例：amem submit --file payload.json --json
-                       （兼容入口 amem daily log / docs add / remember / learn 继续保留，供历史自动化调用）
-
-【一、日常记录与检索（看了什么 / 做了什么 / 学会了什么）】
-  amem daily log       记录或按 --key 原地更新今日进展/里程碑/阻塞项到 daily/YYYY-MM-DD.md
-  amem daily show      查看指定日期（默认今天）的日报全景
-  amem docs add        登记产出文档/表格/PR（--role output）或外部 PRD/参考要点（--role prd|ref --body ...）
-  amem docs search     秒查跨项目文档、飞书表格、PRD 要点（穿透 docs/refs/）与 PR 链接
-  amem docs list       按类型（--kind）或角色（--role）列出已登记文档
-  amem docs sync       从历史对话 history/ 中补扫未登记的飞书与 PR 链接
-  amem remember        按功能模块（--section）写入或原地更新项目常青知识 projects/<repo>.md
-  amem learn           记录讨论/评审/排查中纠正的认知（--before 原认知 → --summary 纠正后）到 learnings.md
-  amem promote         将某条 TB 任务或历史会话笔记提炼沉淀进长期记忆
-  amem search          全库检索（docs / memory / daily / sessions / history / tasks）
-  amem git-report      统计指定仓库某天的精确 commit 明细、增删行数与未提交改动
-
-【二、自动采集与增量同步】
-  amem history sync    增量清洗归档 Antigravity/Codex/Claude/Cursor/DSH/OpenClaw/TB 对话、Git 统计与 TB 流水线报告产物
-  amem feishu chats    列出当前 lark-cli 用户身份加入的全部飞书群（按最近活跃排序）
-  amem feishu sync     按群游标同步文档/PR、@我、需求/代码讨论与决策，支持 --dry-run / --links-only
-
-【三、知识提炼与问答】
-  amem ingest          导入本地文件（脱敏写入 sessions/inputs/）并加入待提炼队列
-  amem distill         用模型将待提炼队列（对话/TB 流水线产物/导入资料）提炼为带原文证据的知识条目
-  amem ask             基于提炼知识库 + 可选实证（Git/PR/卡片）回答问题
-  amem chat            进入多轮交互式记忆问答终端
-
-【四、Agent 集成与帮助】
-  amem mcp             启动独立 stdio MCP Server（供 Antigravity / Codex / Claude / DSH 挂载）
-  amem hook            处理各 Agent 结束钩子（antigravity-stop / claude-stop / codex-notify）
-  amem status          只读查看归档与知识整理状态（不初始化数据库、不调用模型）
-  amem help [子命令]   查看中文总览或指定子命令的详细用法与示例（如：amem help feishu）
-  amem version         显示当前版本号
-
-提示：所有写入均自动脱敏；常用参数均支持 --memory-repo DIR 与 --json。
-"""
 
 SUBCOMMAND_HELP: dict[str, str] = {
-    "submit": """amem submit - Agent 统一结构化提交入口（推荐；共享 schema + 校验后复用现有存储）
+    "submit": """amem submit - 提交结构化记录，日报/资产事实直接记录；推算和长期知识先入预备库。原始文件用 amem ingest。
 
 用法：
   amem submit --file PATH|- [--json] [--memory-repo DIR]
@@ -70,6 +31,7 @@ SUBCOMMAND_HELP: dict[str, str] = {
 
 说明：
   - JSON 对象必填 kind/agent/project/key/title/summary/evidence，其中 kind 为 daily|doc|learn|remember。
+  - daily 对话可传 priority=high，需附 session 证据，普通提交默认 normal。
   - evidence 至少一条 {\"type\":\"commit|doc|pr|session|task|file\",\"ref\":\"...\"}。
   - daily 另必填 status(done|doing|blocked)；doc 必填 location/role，prd|ref 必须有结构化 body；
     learn 必填 before；remember 必填 section。
@@ -187,21 +149,29 @@ Agent 日常写入请优先使用：amem submit --file - （kind=learn，带 evi
 用法：
   amem ingest FILE_PATH [--project 项目] [--memory-repo DIR] [--json]
 """,
-    "distill": """amem distill - 将待提炼队列中的资料提炼为带原文证据的知识条目（knowledge/extracted/ + FTS5）
+    "distill": """amem distill - 将待提炼资料变成待考试候选；模型产物不直接写正式索引
 
 用法：
   amem distill [--limit N] [--project 项目] [--status] [--memory-repo DIR] [--json]
 """,
-    "ask": """amem ask - 基于知识库与可选实时证据（Git/PR/卡片）回答问题
+    "ask": """amem ask - 默认由模型理解提问并给出带引用的回答；--no-llm 只看本地证据。
 
 用法：
   amem ask "问题" [--keywords 关键词] [--project 项目] [--llm | --no-llm]
-           [--repo 目录 --commit SHA --branch 分支] [--pr 编号 --pr-repo 仓库] [--card 卡片KEY] [--json]
+           [--repo 代码仓 | --doc 文档] [--json]
+
+说明：
+  - 未给开关时：已配置模型则让模型自主检索并作答，未配置模型则退回本地检索
+  - --llm：强制模型理解提问；--no-llm：只做本地检索与摘要，不调用模型
+  - 优先查已提交的资料。缺证且明确指定 --repo 或 --doc 时，只读补证，不自动入库
+  - --repo 绝对本地 Git 根目录：只读受控代码；--doc 需求或设计文档：只读一篇飞书/Lark 文档
+  - 旧 commit/branch/pr/pr-repo/card/profile 参数仅兼容解析，不查 PR、卡片或远端历史
+  - 一般问题的本地检索模式只列证据；日报仍可本地摘要
 """,
-    "chat": """amem chat - 多轮交互式记忆问答终端
+    "chat": """amem chat - 多轮只读问答，可在缺证时读指定代码或需求/设计文档，不自动入库
 
 用法：
-  amem chat [--project 项目] [--limit N] [--memory-repo DIR] [--llm | --no-llm] [--json]
+  amem chat [--project 项目] [--limit N] [--memory-repo DIR] [--repo 代码仓 | --doc 文档] [--llm | --no-llm] [--json]
 """,
     "status": """amem status - 只读查看归档同步与知识整理运行状态
 
@@ -226,12 +196,14 @@ Agent 日常写入请优先使用：amem submit --file - （kind=learn，带 evi
 
 
 def main(argv: list[str] | None = None) -> int:
+    """命令分发：查 _COMMAND_INDEX，帮助文本与实现共用同一张表。"""
     argv = list(sys.argv[1:] if argv is None else argv)
     if not argv or argv[0] in {"-h", "--help", "help"}:
         if len(argv) >= 2 and argv[0] == "help":
             target = argv[1].strip().lower()
-            if target in SUBCOMMAND_HELP:
-                print(SUBCOMMAND_HELP[target], end="")
+            detail = _command_help(target)
+            if detail:
+                print(detail, end="")
                 return 0
             print(f"amem: 未知子命令 '{argv[1]}'\n", file=sys.stderr)
             print(USAGE, end="", file=sys.stderr)
@@ -242,44 +214,16 @@ def main(argv: list[str] | None = None) -> int:
         print(f"amem {__version__}")
         return 0
     cmd, rest = argv[0], argv[1:]
-    try:
-        if cmd == "mcp":
-            from amem.mcp_server import main as mcp_main
-
-            return mcp_main(rest)
-        if cmd == "chat":
-            from amem.chat import main as chat_main
-
-            return chat_main(rest)
-        if cmd == "status":
-            return _cmd_status(rest)
-        if cmd == "submit":
-            return _cmd_submit(rest)
-        if cmd in {"ingest", "distill", "ask"}:
-            return _cmd_knowledge(cmd, rest)
-        if cmd == "daily":
-            return _cmd_daily(rest)
-        if cmd == "remember":
-            return _cmd_remember(rest)
-        if cmd == "learn":
-            return _cmd_learn(rest)
-        if cmd == "promote":
-            return _cmd_promote(rest)
-        if cmd == "search":
-            return _cmd_search(rest)
-        if cmd == "docs":
-            return _cmd_docs(rest)
-        if cmd == "history":
-            return _cmd_history(rest)
-        if cmd == "feishu":
-            return _cmd_feishu(rest)
-        if cmd == "git-report":
-            return _cmd_git_report(rest)
-        if cmd == "hook":
-            return _cmd_hook(rest)
+    command = _COMMAND_INDEX.get(cmd)
+    if command is None:
         print(f"unknown command: {cmd}\n", file=sys.stderr)
         print(USAGE, end="", file=sys.stderr)
         return 2
+    try:
+        from amem.source_integrity import assert_clean_code
+
+        assert_clean_code()
+        return command.handler(rest)
     except (ValueError, FileNotFoundError, OSError, RuntimeError) as exc:
         print(f"amem: {exc}", file=sys.stderr)
         return 1
@@ -295,7 +239,22 @@ def _cmd_status(argv: list[str]) -> int:
     )
     parser.add_argument("--memory-repo", help="记忆仓库目录（默认与全局配置一致）")
     parser.add_argument("--json", action="store_true", help="输出白名单字段的 JSON")
+    parser.add_argument("--pipeline", action="store_true", help="查看各阶段按日和 Agent 汇总的日志")
+    parser.add_argument("--since", default="", help="日志起始日 YYYY-MM-DD")
+    parser.add_argument("--expected-agents", default="", help="在有观测的日期对照预期 Agent，逗号分隔")
     args = parser.parse_args(argv)
+    if args.pipeline:
+        from amem.pipeline_log import pipeline_report
+        from amem.store import resolve_memory_repo
+        try:
+            report = pipeline_report(resolve_memory_repo(args.memory_repo), since=args.since,
+                                     expected_agents=args.expected_agents.split(","))
+        except ValueError as exc:
+            parser.error(str(exc))
+        print(json.dumps(report, ensure_ascii=False, indent=None if args.json else 2))
+        return 0
+    if args.since or args.expected_agents:
+        parser.error("--since / --expected-agents 需要 --pipeline")
     result = read_status(resolve_memory_repo(args.memory_repo))
     if args.json:
         print(json.dumps(result, ensure_ascii=False))
@@ -322,8 +281,8 @@ def _cmd_submit(argv: list[str]) -> int:
         prog="amem submit",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         description=(
-            "Agent 统一结构化提交入口：读取一个 JSON 对象，先做共享 schema 校验，"
-            "再复用 daily/docs/memory 现有存储。校验失败不会写入任何文件。"
+            "Agent 结构化记录入口：读取 JSON 并校验格式及证据引用，"
+            "日报/资产事实可直写；learn/remember 或 claim_kind=inferred 只入预备库。原始文件用 amem ingest。"
         ),
         epilog=(
             "必填：kind(daily|doc|learn|remember), agent, project, key, title, summary, evidence。\n"
@@ -384,6 +343,9 @@ def _cmd_submit(argv: list[str]) -> int:
         print(json.dumps({"ok": True, **result}, ensure_ascii=False))
         return 0
     kind = result.get("submission_kind", "memory")
+    if result.get("stage") == "prepared":
+        print(f"待考试 · {result['candidate_id']}（未入正式库）")
+        return 0
     target = (
         result.get("path")
         or result.get("topic_path")
@@ -397,9 +359,24 @@ def _cmd_submit(argv: list[str]) -> int:
     return 0
 
 
+def _ask_uses_model(force_model: bool, force_local: bool) -> bool:
+    """Decide whether an ask call goes through the model.
+
+    Default: use the model when one is configured. ``--no-llm`` forces local
+    retrieval, ``--llm`` forces the model even if configuration looks absent
+    (the call itself then surfaces the real error).
+    """
+    if force_model:
+        return True
+    if force_local:
+        return False
+    from amem.knowledge import model_configured
+
+    return model_configured()
+
+
 def _cmd_knowledge(command: str, argv: list[str]) -> int:
     from amem.knowledge import answer, distill, ingest_file, queue_status
-    from amem.live_evidence import collect_live
     from amem.store import resolve_memory_repo
 
     parser = argparse.ArgumentParser(prog=f"amem {command}")
@@ -408,6 +385,7 @@ def _cmd_knowledge(command: str, argv: list[str]) -> int:
     parser.add_argument("--json", action="store_true")
     if command == "ingest":
         parser.add_argument("path", type=Path)
+        parser.add_argument("--agent", default=os.environ.get("AMEM_AGENT", ""), help="来源 Agent，用于接收日志")
     else:
         parser.add_argument("--limit", type=int, default=3 if command == "distill" else 8)
     if command == "distill":
@@ -415,23 +393,27 @@ def _cmd_knowledge(command: str, argv: list[str]) -> int:
     if command == "ask":
         parser.add_argument("query")
         model = parser.add_mutually_exclusive_group()
-        model.add_argument("--llm", action="store_true", help="让模型自主检索和整理")
-        model.add_argument("--no-llm", action="store_true", help="只做本地检索和摘要（默认）")
-        for option in ("keywords", "repo", "commit", "branch", "pr", "pr-repo", "card", "profile"):
-            parser.add_argument("--" + option, default="")
+        model.add_argument("--llm", action="store_true", help="强制让模型理解提问并作答")
+        model.add_argument("--no-llm", action="store_true", help="只做本地检索与摘要，不调用模型")
+        parser.add_argument("--keywords", default="")
+        source = parser.add_mutually_exclusive_group()
+        source.add_argument("--repo", default="", help="库内缺证时只读本地 Git 根目录中的代码")
+        source.add_argument("--doc", default="", help="库内缺证时只读指定的一篇需求或设计文档")
+        for option in ("commit", "branch", "pr", "pr-repo", "card", "profile"):
+            parser.add_argument("--" + option, default="", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     repo = resolve_memory_repo(args.memory_repo)
     if command != "ingest" and not 1 <= args.limit <= 30:
         parser.error("--limit 取值 1–30")
     if command == "ingest":
-        result = ingest_file(args.path, args.project, repo)
+        result = ingest_file(args.path, args.project, repo, agent=args.agent)
     elif command == "distill":
         result = queue_status(repo, args.project, args.limit) if args.status else distill(repo, args.limit, args.project)
     else:
-        live = collect_live(repo=args.repo, commit=args.commit, branch=args.branch, pr=args.pr,
-                           pr_repo=args.pr_repo, card=args.card, profile=args.profile)
         result = answer(args.query, repo=repo, keywords=args.keywords, project=args.project,
-                        limit=args.limit, use_model=args.llm, live=live)
+                        limit=args.limit, use_model=_ask_uses_model(args.llm, args.no_llm),
+                        prefer_local_daily=not args.llm, auto_acquire=False,
+                        code_repo=args.repo, document=args.doc, user_supplied_source=True)
     print(json.dumps(result, ensure_ascii=False, indent=None if args.json else 2))
     return 0
 
@@ -511,10 +493,10 @@ def _cmd_remember(argv: list[str]) -> int:
     p.add_argument("--json", action="store_true")
     a = p.parse_args(argv)
     body = Path(a.body_file).expanduser().read_text(encoding="utf-8") if a.body_file else a.body
-    res = remember_fact(
-        a.title,
-        a.summary,
-        topic=a.topic,
+    from amem.candidate_stage import stage_legacy_note
+    res = stage_legacy_note(
+        title=a.title, summary=a.summary,
+        kind="remember", topic=a.topic,
         section=a.section,
         before=a.before,
         workspace=a.workspace,
@@ -529,7 +511,7 @@ def _cmd_remember(argv: list[str]) -> int:
     if a.json:
         print(json.dumps(res, ensure_ascii=False))
     else:
-        print(f"saved -> {res['topic_path']}\n  {res['entry']}")
+        print(f"待考试 · {res['candidate_id']}（未入正式库）")
     return 0
 
 
@@ -552,10 +534,10 @@ def _cmd_learn(argv: list[str]) -> int:
     a = p.parse_args(argv)
     body = Path(a.body_file).expanduser().read_text(encoding="utf-8") if a.body_file else a.body
     scope = f"项目 {a.project}" if a.project else "跨项目通用"
-    res = remember_fact(
-        a.title,
-        a.summary,
-        topic="learnings",
+    from amem.candidate_stage import stage_legacy_note
+    res = stage_legacy_note(
+        title=a.title, summary=a.summary,
+        kind="learn", project=a.project,
         section=a.section,
         before=a.before,
         scope=scope,
@@ -570,7 +552,7 @@ def _cmd_learn(argv: list[str]) -> int:
     if a.json:
         print(json.dumps(res, ensure_ascii=False))
     else:
-        print(f"learned -> {res['topic_path']}\n  {res['entry']}")
+        print(f"待考试 · {res['candidate_id']}（未入正式库）")
     return 0
 
 
@@ -584,7 +566,8 @@ def _cmd_promote(argv: list[str]) -> int:
     p.add_argument("--commit", action="store_true")
     p.add_argument("--json", action="store_true")
     a = p.parse_args(argv)
-    res = promote_note(
+    from amem.candidate_stage import stage_promotion
+    res = stage_promotion(
         a.note_ref,
         summary=a.summary,
         topic=a.topic,
@@ -595,7 +578,7 @@ def _cmd_promote(argv: list[str]) -> int:
     if a.json:
         print(json.dumps(res, ensure_ascii=False))
     else:
-        print(f"promoted -> {res['topic_path']}\n  {res['entry']}")
+        print(f"待考试 · {res['candidate_id']}（未入正式库）")
     return 0
 
 
@@ -848,3 +831,166 @@ def _cmd_feishu(argv: list[str]) -> int:
         return 0
     print(usage, file=sys.stderr)
     return 2
+
+
+# ---------------------------------------------------------------------------
+# 命令表：CLI 的单一事实来源。
+# 帮助分组、一行摘要与运行时分发全部从这里派生，新增命令只加一行声明，
+# 避免手写 USAGE 与 if 分发链各自漂移（历史上有过帮助列了命令但分发漏掉）。
+# ---------------------------------------------------------------------------
+
+from dataclasses import dataclass
+from typing import Callable
+
+
+@dataclass(frozen=True)
+class Command:
+    """一个可分发 CLI 子命令。
+
+    name 是 argv[0] 分发键；label 是帮助里展示的写法（可带子命令提示）。
+    """
+
+    name: str
+    usage: str
+    handler: Callable[[list[str]], int]
+    label: str = ""
+    note: str = ""
+
+
+def _run_setup(argv: list[str]) -> int:
+    from amem.setup import main as setup_main
+
+    return setup_main(argv)
+
+
+def _run_mcp(argv: list[str]) -> int:
+    from amem.mcp_server import main as mcp_main
+
+    return mcp_main(argv)
+
+
+def _run_chat(argv: list[str]) -> int:
+    from amem.chat import main as chat_main
+
+    return chat_main(argv)
+
+
+def _run_conflicts(argv: list[str]) -> int:
+    from amem.conflicts import cli as conflicts_cli
+
+    return conflicts_cli(argv)
+
+
+def _run_lock(argv: list[str]) -> int:
+    from amem.lock import main as lock_main
+
+    return lock_main(argv)
+
+
+def _run_knowledge(command: str) -> Callable[[list[str]], int]:
+    def handler(argv: list[str]) -> int:
+        return _cmd_knowledge(command, argv)
+
+    return handler
+
+
+_COMMAND_GROUPS: tuple[tuple[str, tuple[Command, ...]], ...] = (
+    (
+        "一、交资料与结构化记录",
+        (
+            Command("ingest", "原始文件脱敏后暂存，加入待提炼队列；不直接入库", _run_knowledge("ingest")),
+            Command(
+                "submit",
+                "提交带证据引用的结构化记录（daily/doc/learn/remember）",
+                _cmd_submit,
+                note="日报和资产事实直写；推算、learn、remember 先入预备库",
+            ),
+            Command("history", "sync 归档各 Agent 对话、Git 统计与 TB 流水线产物", _cmd_history),
+            Command("feishu", "chats 查看群；sync 增量同步文档、PR、需求与决策", _cmd_feishu),
+        ),
+    ),
+    (
+        "二、队列、提炼与复核",
+        (
+            Command("status", "只读查看归档、待提炼和整理状态", _cmd_status),
+            Command("distill", "处理待提炼队列，只产出待考试候选", _run_knowledge("distill")),
+            Command("conflicts", "list / show 编号 / resolve 编号 old|new|both 查看或裁决知识冲突", _run_conflicts),
+        ),
+    ),
+    (
+        "三、事实记录与知识候选（兼容命令）",
+        (
+            Command("daily", "log 写入或更新进展；show 查看日报", _cmd_daily),
+            Command("docs", "add/search/list/sync 管理横向文档和索引", _cmd_docs),
+            Command("remember", "提交项目知识候选，等待考试", _cmd_remember),
+            Command("learn", "提交认知纠偏候选，等待考试", _cmd_learn),
+            Command("promote", "把历史或任务摘要送入预备库", _cmd_promote),
+        ),
+    ),
+    (
+        "四、查询与问答",
+        (
+            Command("search", "检索 docs / memory / daily / sessions / history / tasks", _cmd_search),
+            Command("ask", "默认由模型理解提问并作答；--no-llm 只返回本地证据", _run_knowledge("ask")),
+            Command("chat", "进入多轮记忆问答终端", _run_chat),
+            Command("git-report", "查看指定仓库某天的 Git 提交和未提交改动", _cmd_git_report),
+        ),
+    ),
+    (
+        "五、写入锁与 Agent 集成",
+        (
+            Command("setup", "交互配置本机模型；不联网测试", _run_setup),
+            Command("lock", "status / check 检查写入锁；其他子命令供维护", _run_lock),
+            Command("mcp", "启动供 Agent 挂载的 stdio MCP Server", _run_mcp),
+            Command("hook", "处理 Agent 结束钩子", _cmd_hook),
+        ),
+    ),
+)
+
+_COMMAND_INDEX: dict[str, Command] = {
+    command.name: command for _, commands in _COMMAND_GROUPS for command in commands
+}
+
+_MULTI_VERB_ALIASES = ("log", "show", "add", "search", "list", "sync", "chats")
+
+
+def _render_usage(groups: tuple[tuple[str, tuple[Command, ...]], ...] = _COMMAND_GROUPS) -> str:
+    lines = [
+        "amem - 个人记忆体外扩展（跨 Agent Obsidian 知识库 CLI，默认仓库 ~/agent-memory）",
+        "",
+    ]
+    for title, commands in groups:
+        lines.append(f"【{title}】")
+        for command in commands:
+            if command.name == "history":
+                continue  # Preserve scheduled archival compatibility.
+            label = f"amem {command.label or command.name}"
+            lines.append(f"  {label:22}{command.usage}")
+            if command.note:
+                lines.append(f"  {'':22}{command.note}")
+        lines.append("")
+    lines.extend(
+        [
+            "  amem help [子命令]     查看中文总览或指定子命令的详细用法与示例（如：amem help feishu）",
+            "  amem version           显示当前版本号",
+            "",
+            "提示：所有写入均自动脱敏；常用参数均支持 --memory-repo DIR 与 --json。",
+            "锁只保护受管文件的写入与提交；通过写入校验不等于知识已过考。",
+        ]
+    )
+    return "\n".join(lines) + "\n"
+
+
+USAGE = _render_usage()
+
+
+def _command_help(name: str) -> str | None:
+    if name == "history":
+        return "历史归档由后台任务自动执行；日常无需手动同步。用 amem status 查看归档状态。\n"
+    detail = SUBCOMMAND_HELP.get(name)
+    if detail:
+        return detail
+    command = _COMMAND_INDEX.get(name)
+    if command is None:
+        return None
+    return f"amem {name} - {command.usage}\n\n用法：\n  amem {name} [--memory-repo DIR] [--json]\n"

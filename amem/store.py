@@ -76,6 +76,16 @@ def atomic_write_text(path: Path, text: str) -> None:
             tmp.unlink()
         except FileNotFoundError:
             pass
+    # 写入锁：受管记忆文件由 amem 登记基线并回设只读。
+    # 锁出错绝不中断业务写入，但必须告警，避免"静默失锁"。
+    try:
+        from amem.lock import record_write_for_path
+
+        record_write_for_path(path)
+    except Exception as exc:  # noqa: BLE001 - 锁不是写入的前置条件
+        import sys
+
+        print(f"amem(lock): 登记 {path} 失败：{exc}", file=sys.stderr)
 
 
 def project_slug(workspace: Any) -> str:
@@ -439,6 +449,9 @@ def log_daily_progress(
         tokens = (tag_key,) if tag_key else ()
         updated_text, replaced = _upsert_section_line(existing, "## 今日进展与里程碑", entry, tokens)
         atomic_write_text(path, updated_text)
+    from amem.pipeline_log import record_event
+    record_event(repo, "admit", agent=agent, project=proj or "", source=f"daily:{day}:{tag_key}",
+                 source_day=day, backend="manual", outcome="direct_written", count=1)
     return {
         "date": day,
         "path": str(path),
@@ -611,6 +624,7 @@ def remember_fact(
 
     updated_existing = False
     title_marker = f"- **{clean_title}**："
+    match_tokens = tuple(t for t in (title_marker, stable_key) if t)
     commit_sha: str | None = None
     with _RepoLock(repo):
         if commit:
@@ -630,7 +644,7 @@ def remember_fact(
                     existing_text,
                     section_heading,
                     [entry],
-                    (title_marker, stable_key) if stable_key else (title_marker,),
+                    match_tokens,
                 )
                 atomic_write_text(topic_path, updated_text)
             else:
@@ -754,8 +768,8 @@ _QUERY_WEAK_TERMS = frozenset({
     "项目", "文档", "记录", "信息", "功能", "方法", "方式", "时候", "东西", "事情",
     "操作", "查看", "检查", "做过", "看过",
 })
-_KIND_BOOST = {"memory": 0.18, "history": 0.16, "task": 0.09, "session": 0.06, "daily": 0.04}
-_KIND_ORDER = {"memory": 0, "history": 1, "task": 2, "session": 3, "daily": 4}
+_KIND_BOOST = {"fact": 0.35, "memory": 0.18, "history": 0.16, "task": 0.09, "session": 0.06, "daily": 0.04}
+_KIND_ORDER = {"fact": -1, "memory": 0, "history": 1, "task": 2, "session": 3, "daily": 4}
 
 
 def _query_lexical_terms(query: str) -> list[str]:
@@ -860,6 +874,140 @@ def _rank_search_results(results: list[dict[str, Any]], limit: int) -> list[dict
     return selected
 
 
+_FORMAL_ACTION = re.compile(r"(恢复|重启|部署|迁移|启动|停止|入库|回滚|开启|关闭|启用|禁用|上线|下线)")
+_FORMAL_ID = re.compile(r"(?<![a-z0-9_-])[a-z][a-z0-9_]*-\d+(?![a-z0-9_-])")
+_FORMAL_CLAUSE = re.compile(r"[。！？；，!?;,\n]+|\.(?=\s|$)")
+_FORMAL_MAX_NOTE_BYTES = 8 * 1024 * 1024
+
+
+def _formal_query(query: str):
+    """Use verbatim query words first; split only unambiguous technical actions."""
+    literal = query.casefold().strip("。！？!? \t\n")
+    terms = literal.split()
+    if not terms or len(literal) > 500 or len(terms) > 12:
+        return (), (), frozenset()
+    ids = frozenset(_FORMAL_ID.findall(literal))
+    concepts = []
+    for term in _query_lexical_terms(literal):
+        parts = [part for part in _FORMAL_ACTION.split(term) if part]
+        if len(parts) > 1 and all(len(part) >= 2 for part in parts):
+            concepts.extend(parts)
+        else:
+            concepts.append(term)
+    return terms, tuple(dict.fromkeys(concepts)), ids
+
+
+def _formal_quote_score(quote: str, exact, concepts, ids) -> float:
+    """A fact's title or aliases must not lend a subject to another clause."""
+    score = 0.0
+    for clause in _FORMAL_CLAUSE.split(quote.casefold()):
+        if ids and not ids.issubset(_FORMAL_ID.findall(clause)):
+            continue
+        if all(term in clause for term in exact):
+            return 1.0
+        if concepts and all(term in clause for term in concepts):
+            score = 0.95
+    return score
+
+
+def _safe_existing_vault_file(repo: Path, relative: str) -> Path | None:
+    rel = Path(relative)
+    if rel.is_absolute() or any(part in {"", ".", ".."} for part in rel.parts):
+        return None
+    path = repo / rel
+    if path.resolve() != path or not path.is_file():
+        return None
+    return path
+
+
+def _formal_search_rows(repo: Path, query: str, project: str, limit: int) -> list[dict]:
+    """Read the official fact table, and verify current source evidence before recall."""
+    import hashlib
+    import sqlite3
+    from functools import lru_cache
+
+    from amem.knowledge import (
+        _evaluation_isolation_enabled,
+        _evaluation_rules,
+        _matched_evaluation_rule,
+        _read_index,
+    )
+
+    exact, concepts, ids = _formal_query(query)
+    if not exact or limit <= 0:
+        return []
+
+    @lru_cache(maxsize=4)
+    def source_text(source: str, fingerprint: str) -> str:
+        if not source.endswith(".md") or any(p.startswith(".") for p in Path(source).parts):
+            return ""
+        if not re.fullmatch(r"[0-9a-f]{64}", fingerprint):
+            return ""
+        try:
+            path = _safe_existing_vault_file(repo, source)
+            if path is None:
+                return ""
+            with path.open("rb") as handle:
+                data = handle.read(_FORMAL_MAX_NOTE_BYTES + 1)
+            if len(data) > _FORMAL_MAX_NOTE_BYTES or hashlib.sha256(data).hexdigest() != fingerprint:
+                return ""
+            # Formal read never consults model credentials; require a verbatim
+            # quote in the current stored note, not a fresh transformation.
+            return data.decode("utf-8")
+        except (OSError, ValueError, RuntimeError):
+            return ""
+
+    try:
+        if _safe_existing_vault_file(repo, ".amem/knowledge.sqlite3") is None:
+            return []
+        rules = _evaluation_rules(repo) if _evaluation_isolation_enabled() else {}
+        found = {1.0: [], 0.95: []}
+        seen = set()
+        with _read_index(repo) as db:
+            # FTS primes ranking; it is not an exclusive filter. Evidence-only
+            # matches must remain discoverable even when no FTS term matches.
+            tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            tokens = list(dict.fromkeys(t for t in (*exact, *concepts) if 3 <= len(t) <= 80))[:12]
+            official = """SELECT f.path,f.summary,f.evidence,s.fingerprint,s.project
+                          FROM fact f JOIN source s USING(path)
+                          WHERE s.state='extracted' AND (?='' OR s.project=?)"""
+            blocked = set()
+            if "manual_batch_disposition" in tables:
+                blocked.update(db.execute(
+                    "SELECT path,fingerprint FROM manual_batch_disposition WHERE applied_state='review_quarantined'"
+                ))
+            if "fact_fts" in tables and tokens:
+                try:
+                    pattern = " OR ".join('"' + token.replace('"', '""') + '"' for token in tokens)
+                    rows = db.execute(official + " ORDER BY (f.id IN (SELECT rowid FROM fact_fts WHERE fact_fts MATCH ?)) DESC, f.id DESC",
+                                      (project, project, pattern))
+                except sqlite3.OperationalError:
+                    rows = db.execute(official + " ORDER BY f.id DESC", (project, project))
+            else:
+                rows = db.execute(official + " ORDER BY f.id DESC", (project, project))
+            for row in rows:
+                source, summary, quote, fingerprint, group = row
+                if (not all(isinstance(x, str) for x in row) or not summary.strip()
+                        or not quote.strip() or len(quote) > 900):
+                    continue
+                score = _formal_quote_score(quote, exact, concepts, ids)
+                if not score or len(found[score]) >= limit or (source, summary, quote) in seen:
+                    continue
+                if ((source, fingerprint) in blocked or _matched_evaluation_rule(repo, source, rules)
+                        or quote not in source_text(source, fingerprint)):
+                    continue
+                seen.add((source, summary, quote))
+                found[score].append({
+                    "source": source, "path": str(repo / source), "entry": one_line_summary(summary, 260),
+                    "quote": quote, "project": group, "knowledge_tier": "formal", "score": score,
+                })
+                if len(found[1.0]) >= limit:
+                    break
+        return (found[1.0] + found[0.95])[:limit]
+    except (OSError, ValueError, RuntimeError, sqlite3.Error):
+        return []
+
+
 def search_memory(
     *,
     query: str = "",
@@ -867,6 +1015,8 @@ def search_memory(
     scope: str = "all",
     limit: int = 15,
     memory_repo: Path | str | None = None,
+    include_formal: bool = True,
+    evidence_only_docs: bool | None = None,
 ) -> dict[str, Any]:
     norm_scope = str(scope or "all").strip().lower()
     if norm_scope not in {"all", "docs", "memory", "daily", "sessions", "history", "tasks"}:
@@ -876,7 +1026,8 @@ def search_memory(
     terms = [part.lower() for part in raw_query.split() if part]
     fallback_terms = _query_lexical_terms(raw_query)
     ws_filter = str(workspace or "").strip().lower()
-    ws_slug = project_slug(workspace).lower() if workspace else ""
+    project = project_slug(str(workspace).strip()) if workspace else ""
+    ws_slug = project.lower()
     limit = max(0, int(limit))
     source_limit = max(limit, 12)
     results: list[dict[str, Any]] = []
@@ -907,6 +1058,7 @@ def search_memory(
                 project=ws_slug or ws_filter,
                 limit=source_limit,
                 memory_repo=repo,
+                evidence_only=(norm_scope == "all" if evidence_only_docs is None else evidence_only_docs),
             )
             for item in doc_hits["entries"]:
                 haystack = item["entry"]
@@ -1077,6 +1229,12 @@ def search_memory(
     # Only fall back when nothing matched precisely, so normal exact queries keep their behavior.
     if limit and not results and fallback_terms:
         collect(exact=False)
+
+    if limit and include_formal and raw_query and norm_scope in {"all", "memory"} and (not ws_filter or project):
+        for item in _formal_search_rows(repo, raw_query, project, source_limit):
+            fields = dict(item)
+            add("fact", fields.pop("source"), fields.pop("entry"), fields.pop("path"),
+                fields.pop("score"), fields)
 
     if raw_query and results:
         selected = _rank_search_results(results, limit)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import shutil
 import subprocess
@@ -22,6 +23,49 @@ from amem.llm import ModelError, complete_json
 # One compensation per source chunk: an initial attempt plus at most one retry.
 RETRY_MAX_ATTEMPTS = 2
 RETRY_BACKOFF_SECONDS = 0.5
+
+DEFAULT_TASK_TIMEOUT = 300
+MIN_TASK_TIMEOUT = 60
+MAX_TASK_TIMEOUT = 1800
+SUBPROCESS_TIMEOUT_GRACE_SECONDS = 15
+DEFAULT_TASK_TIER = "low"
+TASK_TIERS = frozenset({"high", "mid", "low"})
+LOGGER = logging.getLogger(__name__)
+
+
+def _task_settings() -> tuple[int, str]:
+    """Resolve and validate the shared TB task timeout and tier settings."""
+    raw_timeout = os.environ.get("AMEM_TB_TASK_TIMEOUT")
+    timeout = DEFAULT_TASK_TIMEOUT
+    if raw_timeout is not None:
+        try:
+            configured_timeout = int(raw_timeout)
+        except (TypeError, ValueError):
+            LOGGER.warning(
+                "AMEM_TB_TASK_TIMEOUT=%r 非法（必须是整数秒），回退默认值 %d",
+                raw_timeout, DEFAULT_TASK_TIMEOUT,
+            )
+        else:
+            timeout = max(MIN_TASK_TIMEOUT, min(MAX_TASK_TIMEOUT, configured_timeout))
+            if timeout != configured_timeout:
+                LOGGER.warning(
+                    "AMEM_TB_TASK_TIMEOUT=%r 超出范围 %d-%d，钳制为 %d",
+                    raw_timeout, MIN_TASK_TIMEOUT, MAX_TASK_TIMEOUT, timeout,
+                )
+
+    raw_tier = os.environ.get("AMEM_TB_TASK_TIER")
+    if raw_tier is None:
+        tier = DEFAULT_TASK_TIER
+    elif raw_tier in TASK_TIERS:
+        tier = raw_tier
+    else:
+        tier = DEFAULT_TASK_TIER
+        LOGGER.warning(
+            "AMEM_TB_TASK_TIER=%r 非法（只允许 high/mid/low），回退默认值 %s",
+            raw_tier, DEFAULT_TASK_TIER,
+        )
+    return timeout, tier
+
 
 _TRANSIENT_STATUS = frozenset({408, 425, 429, 500, 502, 503, 504})
 _PERMANENT_MARKERS = (
@@ -124,6 +168,7 @@ def retry_transient(call: Callable[[], dict], *, max_attempts: int = RETRY_MAX_A
 
 @contextmanager
 def tb_task_pool(concurrency: int):
+    task_timeout, task_tier = _task_settings()
     executable = shutil.which("tb") or str(Path.home() / ".local/bin/tb")
     jobs: dict[str, Callable[[], dict]] = {}
     failures: dict[str, tuple[str, bool]] = {}
@@ -166,7 +211,7 @@ def tb_task_pool(concurrency: int):
         queue.mkdir()
         (queue / "config.yaml").write_text(
             f"worker_concurrency: {concurrency}\naccept_retry_limit: 0\nworkers:\n"
-            "  low:\n    provider: openai_compatible\n    model: amem-local-task\n"
+            f"  {task_tier}:\n    provider: openai_compatible\n    model: amem-local-task\n"
             f"    base_url: http://127.0.0.1:{server.server_port}/v1\n    api_key_env: AMEM_TB_BRIDGE_KEY\n",
             encoding="utf-8",
         )
@@ -184,9 +229,10 @@ def tb_task_pool(concurrency: int):
             job_id = uuid4().hex
             jobs[job_id] = action
             try:
-                result = command("run", "--tier", "low", "--readonly", "--title", title,
-                                 "--prompt", f"AMEM_JOB={job_id}", "--timeout", "110",
-                                 "--max-result-chars", "0", "--json", timeout=125)
+                result = command("run", "--tier", task_tier, "--readonly", "--title", title,
+                                 "--prompt", f"AMEM_JOB={job_id}", "--timeout", str(task_timeout),
+                                 "--max-result-chars", "0", "--json",
+                                 timeout=task_timeout + SUBPROCESS_TIMEOUT_GRACE_SECONDS)
                 response = json.loads(result.stdout)
                 if not isinstance(response, dict):
                     raise ModelError("TB 任务响应必须是 JSON 对象")
@@ -228,7 +274,11 @@ def tb_task_pool(concurrency: int):
 
 @contextmanager
 def tb_completion_pool(concurrency: int):
-    """Yield a per-chunk completion adapter with one bounded transient retry."""
+    """Yield a per-chunk adapter with its task timeout and bounded transient retry.
+
+    Source-level checkpoints deliberately stay outside this adapter: a retry here
+    can repeat only the current chunk, never an entire multi-chunk source.
+    """
     with tb_task_pool(concurrency) as submit:
         def complete(instruction: str, data: object) -> dict:
             return retry_transient(

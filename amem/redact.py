@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import stat
@@ -47,10 +48,43 @@ def stored_moark_key() -> str:
         return ""
 
 
+def stored_amem_llm_key() -> str:
+    """Read only the exact key from an owned, bounded, private local setup file."""
+    path = Path.home().resolve() / ".config" / "amem" / "llm.json"
+    size_limit = 65536
+    try:
+        if path.resolve() != path:
+            return ""
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600
+                    or info.st_uid != os.getuid() or info.st_nlink != 1
+                    or info.st_size > size_limit):
+                return ""
+            raw = stream.read(size_limit + 1)
+        if len(raw) > size_limit:
+            return ""
+        config = json.loads(raw)
+        key = config.get("api_key") if isinstance(config, dict) else None
+        if isinstance(key, str) and 0 < len(key) <= 8192 and all(33 <= ord(c) < 127 for c in key):
+            return key
+    except (OSError, UnicodeError, ValueError, RuntimeError):
+        pass
+    return ""
+
+
 def redact_text(value: str) -> str:
     text = str(value or "")
     if not text:
         return ""
+    local_key = stored_amem_llm_key()
+    if local_key:
+        if len(local_key) >= 12:
+            text = text.replace(local_key, REDACTED)
+        else:
+            # Short development keys should not corrupt unrelated words.
+            text = re.sub(r"(?<!\w)" + re.escape(local_key) + r"(?!\w)", REDACTED, text)
     for credential in (stored_moark_key(), os.environ.get("MOARK_API_KEY"), os.environ.get("AMEM_LLM_API_KEY")):
         if credential and len(credential) >= 12:
             text = text.replace(credential, REDACTED)

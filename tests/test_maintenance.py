@@ -7,6 +7,7 @@ from datetime import date, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
+from amem.backlog import CapacitySignal
 from amem.knowledge import queue_sources
 from amem.llm import ModelError
 from amem.maintenance import run
@@ -23,6 +24,13 @@ class MaintenanceTest(unittest.TestCase):
             patcher = patch(name, return_value=True)
             patcher.start()
             self.addCleanup(patcher.stop)
+        capacity = patch("amem.backlog.read_capacity", return_value=CapacitySignal("idle", 1, "synthetic idle"))
+        capacity.start()
+        self.addCleanup(capacity.stop)
+        config = patch.dict("os.environ", {"AMEM_PUBLISH_MODE": "staged", "AMEM_BACKLOG_MAX_PER_RUN": "1",
+                                         "AMEM_BACKLOG_MAX_PER_DAY": "12", "AMEM_DAILY_MAX_PER_RUN": "10"})
+        config.start()
+        self.addCleanup(config.stop)
 
     def source(self, day, name):
         path = self.repo / "history" / "codex" / f"{day}-{name}.md"
@@ -30,7 +38,7 @@ class MaintenanceTest(unittest.TestCase):
         path.write_text(name, encoding="utf-8")
         return path
 
-    def test_drains_daily_and_overdue_sources_with_one_history_attempt_per_day(self):
+    def test_manual_legacy_run_drains_daily_then_history_at_capacity(self):
         paths = [self.source(self.since, f"yesterday-{i}") for i in range(5)]
         paths.append(self.source(self.next_day, "today"))
         paths.extend(self.source(self.since - timedelta(days=1), f"history-{i}") for i in range(3))
@@ -40,9 +48,9 @@ class MaintenanceTest(unittest.TestCase):
             self.assertEqual((result["daily_processed"], result["daily_pending"]), (6, 0))
             self.assertEqual((result["historical_processed"], result["historical_pending"]), (1, 2))
             retry = run(self.repo, daily_since=self.since, today=self.next_day)
-            self.assertEqual((retry["sources_processed"], retry["historical_pending"]), (0, 2))
+            self.assertEqual((retry["sources_processed"], retry["historical_pending"]), (1, 1))
             following = run(self.repo, daily_since=self.since, today=self.next_day + timedelta(days=1))
-            self.assertEqual((following["historical_processed"], following["historical_pending"]), (1, 1))
+            self.assertEqual((following["historical_processed"], following["historical_pending"]), (1, 0))
 
     def test_daily_failure_is_retried_after_midnight_before_history(self):
         current = self.source(self.since, "retry")
@@ -75,7 +83,12 @@ class MaintenanceTest(unittest.TestCase):
         with patch("amem.knowledge._extract", return_value=[]) as extract:
             result = run(self.repo, daily_since=self.since, today=self.since)
         extract.assert_called_once_with("daily")
-        self.assertEqual((result["daily_processed"], result["historical_pending"], result["ready"]), (1, 0, 2))
+        self.assertEqual((result["daily_processed"], result["historical_pending"], result["ready"]), (1, 0, 1))
+        with sqlite3.connect(state_dir / "knowledge.sqlite3") as db:
+            self.assertEqual(dict(db.execute("SELECT path,state FROM source")), {
+                current.relative_to(self.repo).as_posix(): "skipped",
+                old.relative_to(self.repo).as_posix(): "extracted",
+            })
 
     def test_tb_backend_keeps_evidence_validation_and_pending_failures(self):
         paths = [self.source(self.since, name) for name in ("valid", "invalid")]
@@ -94,5 +107,9 @@ class MaintenanceTest(unittest.TestCase):
         with patch("amem.maintenance.tb_completion_pool", fake_pool), patch("amem.maintenance._review", return_value=[]):
             result = run(self.repo, daily_since=self.since, today=self.since, use_tb=True)
         self.assertEqual(result["distill_backend"], "tb")
-        self.assertEqual((result["daily_processed"], result["daily_pending"], result["facts_extracted"]), (1, 1, 1))
+        self.assertEqual((result["daily_processed"], result["daily_pending"], result["facts_extracted"]), (1, 1, 0))
+        self.assertEqual(result["prepared_candidates"], 1)
+        with sqlite3.connect(self.repo / ".amem" / "knowledge.sqlite3") as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM fact").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT status FROM prepared_candidate").fetchone()[0], "awaiting_exam")
         self.assertIn("invalid", result["errors"][0]["source"])

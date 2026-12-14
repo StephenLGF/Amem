@@ -25,7 +25,7 @@ class AmemTests(unittest.TestCase):
         self.repo = self.root / "agent-memory"
         self.repo.mkdir()
         (self.repo / "MEMORY.md").write_text("# Memory\n\n## 索引\n", encoding="utf-8")
-        self.ws = "/Users/demo/apps"
+        self.ws = "/example/workspaces/demo-app"
 
     def test_incremental_sync_keeps_old_index_and_task_dialogue(self) -> None:
         import zstandard
@@ -99,9 +99,9 @@ class AmemTests(unittest.TestCase):
                 json.dumps({"source": "USER_EXPLICIT", "type": "USER_INPUT", "created_at": "2026-12-10T07:46:00Z", "content": "<USER_REQUEST>\ntb-20261209-194108-baf43c\n</USER_REQUEST>\n<ADDITIONAL_METADATA>x</ADDITIONAL_METADATA>"}),
                 json.dumps({"source": "MODEL", "type": "PLANNER_RESPONSE", "created_at": "2026-12-10T07:47:00Z", "content": "终审结果为不通过：webtrigger 代理存在 P0 回归，需先修复。"}),
                 json.dumps({"source": "USER_EXPLICIT", "type": "USER_INPUT", "created_at": "2026-12-10T07:52:00Z", "content": "<USER_REQUEST>\n帮我整理成飞书多维表格\n</USER_REQUEST>"}),
-                json.dumps({"source": "MODEL", "type": "PLANNER_RESPONSE", "created_at": "2026-12-10T07:57:00Z", "content": "已全部整理并写入你的飞书多维表格「第二轮漏洞扫描清单」（共 221 条 + 4 个视图 + 1 个总览仪表盘）。"}),
-                json.dumps({"source": "USER_EXPLICIT", "type": "USER_INPUT", "created_at": "2026-12-10T08:00:00Z", "content": "<USER_REQUEST>\n对比 origin/feature/dji\n</USER_REQUEST>"}),
-                json.dumps({"source": "MODEL", "type": "PLANNER_RESPONSE", "created_at": "2026-12-10T08:01:00Z", "content": "已完成 origin/feature/dji 与本地 5 个 TB 改动文件的对账并给出分支整理方案。"}),
+                json.dumps({"source": "MODEL", "type": "PLANNER_RESPONSE", "created_at": "2026-12-10T07:57:00Z", "content": "已全部整理并写入你的飞书多维表格「第二轮示例检查清单」（共 示例记录和总览）。"}),
+                json.dumps({"source": "USER_EXPLICIT", "type": "USER_INPUT", "created_at": "2026-12-10T08:00:00Z", "content": "<USER_REQUEST>\n对比 origin/feature/demo-import\n</USER_REQUEST>"}),
+                json.dumps({"source": "MODEL", "type": "PLANNER_RESPONSE", "created_at": "2026-12-10T08:01:00Z", "content": "已完成 origin/feature/demo-import 与本地 5 个 TB 改动文件的对账并给出分支整理方案。"}),
             ]) + "\n",
             encoding="utf-8",
         )
@@ -109,10 +109,10 @@ class AmemTests(unittest.TestCase):
         # Also seed 1 TB task in home/.tb/tasks/done.
         tb_done = self.home / ".tb" / "tasks" / "done"
         tb_done.mkdir(parents=True)
-        (tb_done / "tb-20261210-120000-abc123.json").write_text(json.dumps({
-            "id": "tb-20261210-120000-abc123",
+        (tb_done / "tb-20000101-000000-000000.json").write_text(json.dumps({
+            "id": "tb-20000101-000000-000000",
             "tier": "high",
-            "title": "汇总 38 条漏洞研判报告",
+            "title": "汇总 示例检查报告",
             "status": "done",
             "workspace": self.ws,
             "finished_at": "2026-12-10T12:00:00+08:00",
@@ -132,12 +132,12 @@ class AmemTests(unittest.TestCase):
         self.assertNotIn("<USER_REQUEST>", daily_text)
         # Multi-turn deliverables ALL surface in the daily human-conversation summary + sub-bullets!
         self.assertIn("飞书多维表格", daily_text)
-        self.assertIn("origin/feature/dji", daily_text)
+        self.assertIn("origin/feature/demo-import", daily_text)
         self.assertIn("webtrigger", daily_text)
         self.assertIn("  - 过程：", daily_text)
         self.assertIn("  - 产物：", daily_text)
         # Task note redacted.
-        task_note = (self.repo / "tasks" / "tb-20261210-120000-abc123.md").read_text(encoding="utf-8")
+        task_note = (self.repo / "tasks" / "tb-20000101-000000-000000.md").read_text(encoding="utf-8")
         self.assertNotIn("sk-leak99999999", task_note)
         self.assertIn("[REDACTED]", task_note)
 
@@ -172,11 +172,11 @@ class AmemTests(unittest.TestCase):
 
     def test_remember_promote_daily_log_hook_and_mcp(self) -> None:
         log_daily_progress(
-            "apps 漏洞梳理",
+            "示例应用检查",
             summary="完成 38 条研判与飞书多维表格",
-            project="apps",
+            project="demo-app",
             status="done",
-            key="apps-sec",
+            key="demo-app-sec",
             date="2026-12-10",
             memory_repo=self.repo,
         )
@@ -201,7 +201,7 @@ class AmemTests(unittest.TestCase):
 
         # Promote from task note.
         (self.repo / "tasks").mkdir(exist_ok=True)
-        (self.repo / "tasks" / "tb-1.md").write_text('# 测试\n\nworkspace: "/Users/demo/apps"\n\n## Result\n\n结论 X\n', encoding="utf-8")
+        (self.repo / "tasks" / "tb-1.md").write_text('# 测试\n\nworkspace: "/example/workspaces/demo-app"\n\n## Result\n\n结论 X\n', encoding="utf-8")
         promoted = promote_note("tb-1", memory_repo=self.repo)
         self.assertIn("[[tasks/tb-1]]", promoted["entry"])
 
@@ -223,7 +223,6 @@ class AmemTests(unittest.TestCase):
                 "daily_log",
                 "daily_show",
                 "memory_promote",
-                "history_sync",
                 "git_report",
                 "docs_register",
                 "docs_search",
@@ -231,18 +230,18 @@ class AmemTests(unittest.TestCase):
         )
         daily_out, is_err = call_tool("daily_show", {"date": "2026-12-10"}, self.repo)
         self.assertFalse(is_err)
-        self.assertIn("apps 漏洞梳理", daily_out["content"])
+        self.assertIn("示例应用检查", daily_out["content"])
 
         # Cross-project docs index: register, fuzzy Chinese search, and unified memory_search priority.
         reg, is_err = call_tool(
             "docs_register",
             {
-                "title": "第二轮漏洞扫描清单",
+                "title": "第二轮示例检查清单",
                 "location": "https://example.feishu.cn/base/ExampleBaseToken123?table=tblExample123&view=vewExample123",
-                "aliases": "二轮漏洞扫描清单, 漏洞表",
-                "project": "apps",
-                "summary": "221 条安全漏洞总表与 apps 38 条研判视图",
-                "key": "round2-vuln-base",
+                "aliases": "二轮示例检查清单, 检查表",
+                "project": "demo-app",
+                "summary": "示例应用检查清单与分类视图",
+                "key": "demo-check-register",
             },
             self.repo,
         )
@@ -251,13 +250,13 @@ class AmemTests(unittest.TestCase):
         self.assertIn("[[docs/INDEX]]", (self.repo / "MEMORY.md").read_text(encoding="utf-8"))
 
         # Search without "第" still hits immediately.
-        hit, is_err = call_tool("docs_search", {"query": "二轮漏洞扫描清单"}, self.repo)
+        hit, is_err = call_tool("docs_search", {"query": "二轮示例检查清单"}, self.repo)
         self.assertFalse(is_err)
         self.assertEqual(hit["count"], 1)
         self.assertIn("ExampleBaseToken123", hit["entries"][0]["entry"])
 
         # Unified memory_search(scope="all") surfaces docs hits first.
-        uni = search_memory(query="二轮漏洞扫描清单", scope="all", memory_repo=self.repo)
+        uni = search_memory(query="二轮示例检查清单", scope="all", memory_repo=self.repo)
         self.assertGreaterEqual(uni["count"], 1)
         self.assertEqual(uni["entries"][0]["kind"], "doc:feishu-base")
 
@@ -274,7 +273,7 @@ class AmemTests(unittest.TestCase):
                 "aliases": "目录删除PRD, folder-delete需求",
                 "project": "example-project",
                 "key": "prd-folder-delete",
-                "summary": "统一五个目录库的删除/迁移规则与 DJI 删除异常展示",
+                "summary": "统一五个目录库的删除/迁移规则与 示例接口 删除异常展示",
                 "body": "## 核心需求\n- 空目录不显示勾选项\n- 携带 token=sk-secret999999 需脱敏\n## 待确认点\n- 迁移失败重试上限",
             },
             self.repo,
@@ -337,7 +336,7 @@ class AmemTests(unittest.TestCase):
         # Nested feature sub-page under projects/<repo>/<feature>.md is also searchable.
         sub_dir = self.repo / "projects" / "example-project"
         sub_dir.mkdir(parents=True, exist_ok=True)
-        (sub_dir / "dji-contract.md").write_text("# DJI 契约\n\n- **automationScriptText 受保护**：禁止改名\n", encoding="utf-8")
+        (sub_dir / "sample-contract.md").write_text("# 示例接口 契约\n\n- **automationScriptText 受保护**：禁止改名\n", encoding="utf-8")
         sub_hit = search_memory(query="automationScriptText", scope="memory", memory_repo=self.repo)
         self.assertEqual(sub_hit["count"], 1)
 
@@ -352,9 +351,15 @@ class AmemTests(unittest.TestCase):
             "--json",
         ])
         self.assertEqual(rc, 0)
-        learnings_text = (self.repo / "learnings.md").read_text(encoding="utf-8")
-        self.assertIn("## 工程实践与协作纠偏", learnings_text)
-        self.assertIn("原认知：把历史对话和日报链接堆在 projects/<repo>.md 里 → 纠正/结论：按功能模块写常青文档", learnings_text)
+        self.assertFalse((self.repo / "learnings.md").exists())
+        with sqlite3.connect(self.repo / ".amem" / "knowledge.sqlite3") as db:
+            candidate = db.execute(
+                "SELECT summary,status FROM prepared_candidate WHERE summary LIKE ?", ("按功能模块%",)
+            ).fetchone()
+            self.assertEqual(candidate, ("按功能模块写常青文档，变更原地更新并由 Git 留痕", "awaiting_exam"))
+            self.assertEqual(db.execute(
+                "SELECT count(*) FROM fact WHERE summary LIKE ?", ("按功能模块%",)
+            ).fetchone()[0], 0)
 
         daily_text = Path(reg2["daily_path"]).read_text(encoding="utf-8")
         reading = daily_text.split("## 看了什么", 1)[1].split("\n## ", 1)[0]
@@ -362,8 +367,8 @@ class AmemTests(unittest.TestCase):
         self.assertEqual(reading.count("[read:key:prd-folder-delete]"), 1)
         self.assertIn("最多", note_path.read_text(encoding="utf-8"))
         self.assertIn("确认迁移失败重试上限为 3 次", reading)
-        self.assertIn("[[learnings]]", learning)
-        self.assertIn("原认知", learning)
+        self.assertNotIn("[[learnings]]", learning)
+        self.assertNotIn("原认知", learning)
 
         historic = remember_fact(
             "先核对目标视图", "写入后回读指定视图和真实链接",
@@ -397,7 +402,7 @@ class AmemTests(unittest.TestCase):
         self.assertIn("[REDACTED]", staged_text)
         self.assertFalse((self.repo / "tasks" / "artifacts" / pl_id / "temp_script.md").exists())
 
-        qs = queue_status(self.repo, project="apps", limit=10)
+        qs = queue_status(self.repo, project="demo-app", limit=10)
         paths = [row["path"] for row in qs["sources"]]
         self.assertIn(f"tasks/artifacts/{pl_id}/final-review.md", paths)
 

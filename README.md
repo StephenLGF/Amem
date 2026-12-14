@@ -1,35 +1,147 @@
-# Amem
+# AMem 本地记忆
 
-Amem 是面向多个 AI Agent 的本地记忆工具。它把项目知识、文档索引和工作记录保存在独立的 Obsidian Markdown 仓库，并提供 CLI 和 stdio MCP 接口。
+日常只需记住三个入口：**问用 `ask`，交结构化记录用 `submit`，交原始文件用 `ingest`。**
 
-## 快速开始
+| 我要做什么 | 用哪个入口 |
+| --- | --- |
+| 问一个记忆问题 | `amem ask "问题" --project 项目`；MCP 用 `memory_query` |
+| 提交一条可独立理解的记录 | `amem submit --file 记录.json`，格式见 `amem submit --help` |
+| 交一份尚未提炼的本地文件 | `amem ingest 文件 --project 项目 --agent 来源` |
 
-CLI 使用 Bash 和 Python 3.9 或更新版本。核心命令只依赖 Python 标准库。
+## 本机使用
 
-```sh
-git clone https://github.com/StephenLGF/Amem.git
-cd Amem
-./bin/amem version
-./bin/amem --help
-```
-
-记忆目录默认为 `~/agent-memory`。可以用 `AMEM_REPO` 或命令的 `--memory-repo` 指向独立目录。
+需要 Python 3.9 或更新版。下载或克隆代码后，在源码目录运行：
 
 ```sh
-./bin/amem daily log --project example --key release --title '完成发布检查'
-./bin/amem docs search '发布'
-./bin/amem search '发布' --scope daily
+export PATH="$PWD/bin:$PATH"
+export AMEM_REPO="$HOME/amem-vault"
+amem --help
 ```
 
-## 集成
+首次有效提交会创建所需的目录。把源码仓和知识库分开；不要把真实输入、密钥或本机配置提交到 Git。定时任务由部署者配置，见[定时提炼和检索回归](docs/scheduling.md)。
 
-- 运行 `./bin/amem mcp` 启动 stdio MCP 服务。各 Agent 可用同一个 `AMEM_REPO` 访问共享记忆。
-- `./bin/amem history sync --help` 列出历史归档参数。可按来源选择 Antigravity、Codex、Claude、Cursor、DSH、OpenClaw 和 TB。私聊保存脱敏后的完整可见对话；不保存工具调用、工具输出或内部运行提示。OpenClaw 只读本机 SQLite 的临时一致性快照，不修改 Gateway 配置或状态。
-- 飞书同步需要已配置的 `lark-cli`。先用 `./bin/amem feishu sync --help` 选择会话和时间范围。群聊保存文档/PR、需求/代码讨论、决策与必要上下文，过滤琐碎闲聊；全文写入 `inbox/feishu/`，日报只保留摘要。群聊到项目的映射可在本机配置的 `chat_projects` 中指定。
-- 模型提炼和问答使用显式配置的 `AMEM_LLM_BASE_URL`、`AMEM_LLM_MODEL` 和可选的 `AMEM_LLM_API_KEY`。归档和本地检索可以独立运行。
+### 配置模型
 
-## 测试
+`amem setup` 用于交互配置 LLM，可选 Moark 或其他 OpenAI 兼容服务（含本机服务）。输入 API Base URL、模型名和可选 API Key；密钥不回显，本机配置文件权限为 `0600`，不提交到 Git。已有配置默认保留，`AMEM_LLM_*` 环境变量优先。配置不会发起网络测试；自动化应通过密钥管理器注入环境变量，不要把密钥当命令参数。只使用本地查询时不必配置模型。
 
 ```sh
-PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests
+amem setup
+amem setup --help
 ```
+
+## 内测快速上手（给来源 Agent）
+
+1. 先确认你拿到的是用户授权、自己能解释来源的材料，并选对项目。文件进入共享库之前仍应删去凭据、私密信息和无关段落；不要提交整份原生聊天记录。
+2. 由来源 Agent 主动提交，不让 AMem 回头拉取：
+
+   ```sh
+   amem ingest ./testrun-notes.md --project demo-project --agent codex
+   amem status --pipeline --expected-agents codex --json
+   ```
+
+   将 `codex` 换为实际来源，例如 `claude`、`cursor`、`antigravity`、`dsh` 或 `tb`。接收回执表示文件已登记或此前已接收，不代表已提炼或已纳入正式知识。
+
+3. 已经能写成一条独立记录时，用统一 JSON 入口。下面是沙盒演示；正常使用时替换为真实日期、稳定键和可复查的证据引用。把它保存为 `entry.json`，然后提交：
+
+   ```json
+   {
+     "kind": "daily",
+     "agent": "codex",
+     "project": "demo-project",
+     "key": "test-plan-smoke-2026-01-15",
+     "date": "2026-01-15",
+     "title": "核对测试计划列表刷新",
+     "summary": "人工核对了本轮两条用例的刷新回执。",
+     "status": "done",
+     "evidence": [{"type": "file", "ref": "reports/test-plan-smoke.md"}]
+   }
+   ```
+
+   ```sh
+   amem submit --file ./entry.json --json
+   ```
+
+   部署内测前先让人查看原证据、日期、项目和结论，再提交可直接观察的记录。普通 Agent 的回复或字段不是人工确认。若结论还在推断阶段，设 `claim_kind: inferred`，或使用 `learn` / `remember` 送预备库。字段见 `amem submit --help`。同一条记录重交沿用稳定的 `key`，不要靠改键制造重复条目。
+
+## 问答先看正式证据
+
+`amem ask` 默认在已配置模型时让模型理解提问：它自行决定查哪些资料，给出带引用编号的结论；问题含糊、引用不足或证据不够时明确说「资料不足」，不编答案。未配置模型或加 `--no-llm` 时退回本地检索，此模式**只给证据、不生成结论**，输出会标 `evidence_only` 并写明「未生成结论」，别把证据列表当答案。
+
+`amem ask` 和 `memory_query` 优先使用正式证据。没有匹配的正式证据时，可以返回有可核对来源的本地预备事实，标为 **未过考 · 预备库参考**。这是只读参考，不是正式结论；查询不会让候选晋级、入正式库或自动开考。
+
+只查已由其他 Agent 提交的本地资料，不启用模型：
+
+```sh
+amem ask "测试计划详情为什么没有刷新？" --project demo-project --no-llm
+```
+
+MCP 传 use_model: false 可关闭模型；ask/chat 的 --llm 或 MCP use_model: true 让已配置模型归纳库内证据。缺证时，ask/chat 可用 --repo 指定本机 Git 根目录读取代码，或用 --doc 指定一篇飞书/Lark 需求或设计文档。MCP 的 repo/document 只能引用本机配置中预授权的精确路径/URL。两种补证都不自动写库，其原文或候选可由负责的 Agent 用 amem ingest/submit 显式提交后再提炼和验收。不会拉取群消息、历史、PR、卡片或任意网页，旧参数不能恢复该行为。直接找原文用 amem search 或 memory_search；命中不等于已过考。
+
+问问题时最好带项目名、模块与可观察行为；如果长问句没有命中，缩短成辨识度高的词组后再核对原文：
+
+```sh
+amem ask "测试计划详情为什么没有刷新？" --project demo-project --keywords "测试计划 刷新" --no-llm
+amem ask "刷新是在哪里触发的？" --project demo-project --no-llm --repo "$(pwd -P)"
+# DOC_URL 由使用者先设为有权访问的那一篇飞书/Lark HTTPS 链接。
+amem ask "需求规定何时刷新？" --project demo-project --no-llm --doc "${DOC_URL:?请先设置文档链接}"
+```
+
+`--repo` 示例须从要查的本机 Git 根目录运行；`--doc` 需要当前客户端已有访问权及可用的本机 `lark-cli`。二选一。显式文档补证仍会发起一次只读 Lark 请求，`--no-llm` 不是断网模式。
+
+### MCP 客户端
+
+以 stdio 启动 `amem mcp`。下面是常见客户端的配置形状，路径和 URL 都是占位值；不需要补证时，省略两项 `AMEM_QUERY_*` 授权。使用绝对可执行文件路径（若客户端 PATH 找得到 `amem`，也可用命令名）。
+
+```json
+{
+  "mcpServers": {
+    "amem": {
+      "command": "/absolute/path/to/amem",
+      "args": ["mcp"],
+      "env": {
+        "AMEM_REPO": "/absolute/path/to/memory-vault",
+        "AMEM_QUERY_CODE_ROOTS": "/absolute/path/to/approved-git-root",
+        "AMEM_QUERY_DOCUMENTS": "<exact-authorized-document-url>"
+      }
+    }
+  }
+}
+```
+
+读用 `memory_query`，例如传 `{"query":"测试计划如何刷新？","project":"demo-project","use_model":false}`；仅在必要时额外传已授权的 `repo` 或 `document`，不要授权父目录、整站或通配 URL。多个 Git 根按系统路径分隔符连接，多个文档 URL 用空白分隔。结构化提交用 `memory_submit`，参数与 CLI JSON 同一套。MCP 不替代 Git 路径权限和文档客户端的授权。
+
+## 提交和归档
+
+- `submit` 用来交结构化记录。经人核对、有明确日期且可以直接观察的日报事件，以及可回查的资产定位事实（如文档的用途和位置），提交时附来源，经 AMem 校验格式与路由后直写。来源引用不等于证明其真伪，直写也不等于通过知识考试。
+- 归纳、推断、预测，以及 `learn`、`remember` 所提交的知识，先进入预备库（日报或资产记录含推断时可标记 `claim_kind: inferred`）。知识需通过独立考试才可晋级；现有正式记录不受影响。模型或 TB 送来的草稿默认也进同一个预备库；不能靠自报「已确认」绕过人工确认。
+- `ingest` 面向 Agent 提交尚未提炼的本地原始文件：脱敏暂存、排到待提炼队列，不直接写成正式事实，也不会开考。日常无需手动跑后台归档。
+- 目前没有可用于晋级的端到端考试验收入口；查询命中、保存成功、运行检索评测，都不会把预备记录晋级。既有维护命令仍保留，见 [记忆写入与验收](docs/memory-admission.md)。
+
+
+## 定时提炼和固定检索回归
+
+- 定时提炼只消费 `amem ingest` 等已登记在 `sessions/inputs/` 内的待处理来源，跨天仍待处理的会继续；已处理记录不会再次被同一定时任务提炼。已配置的 TB 后端负责提炼，结果进预备库，不自动入正式知识。无合格待处理输入时不发起 TB 工作。
+- 定期 `self_exam` 目前只运行固定检索回归，检验已设定问题的证据检索行为；它不负责逐条审查新候选，不给候选判真实通过或触发晋级。用户仍可按既有授权显式运行维护命令，但定时工作不会自动拉历史、扫描旧档案或清理旧积压。
+
+## 看每一步有没有跑
+
+Agent 提交文件时带上 `--agent codex`（或设置 `AMEM_AGENT`）。例如：
+
+```sh
+amem ingest 对话.md --project demo-project --agent codex
+amem status --pipeline --since 2026-12-14 --expected-agents codex,dsh --json
+```
+
+日志只保留时间、已知 Agent 标签、项目短名、来源散列、来源日期、后端、阶段和结果，不写原文、题干或答案。报表把没有观测到的预期 Agent 与明确耗时待处理的来源日期分开。没写日志不等于失败；历史队列快照是当前状态，旧数据不会伪造历史调用。
+
+日报、资产直写使用 `admit` 记录；候选生成使用 `prepare` 并待独立考试。已接通的定期 `self_exam` 日志是检索回归，不是候选正式过考或晋级。没有运行就没有结果；查预备库仍是只读。
+
+
+## 内测已知限制
+
+- 正式环境中其他 Agent 的实机提交回执、真实企业飞书/Lark 文档授权尚待联调。单条问题能用不代表整个客户端或企业权限已经打通；先用无敏感信息的单条样例验证。
+- 自然中文长问句的召回还没有全面验证。优先带项目，并用短关键词或明确的证据链接复核；检索不到不代表没有这段历史。
+- 旧历史库不会自动拉取；过去归档和老架构留下的内容可能有重复、陈旧或错项目，不承诺无噪。先核对来源和日期，不能把预备库参考当已过考答案。
+- 尚未接通逐候选真实考试和自动晋级。固定检索回归、CLI/MCP 成功回执、只读命中都不是准入证明。
+
+- 日报入口仍有口语变体漏判；内测时可用 `amem ask '2026-01-15 日报' --no-llm` 明确日期。
