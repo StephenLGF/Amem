@@ -231,7 +231,15 @@ class ExamAcceptanceTest(unittest.TestCase):
         self.assertEqual(self.rows("SELECT id FROM fact"), [])
         return candidate, stored_source
 
+    def test_default_exam_never_runs_legacy_model(self):
+        candidate, _ = self.stage_via_real_cli()
+        result = self.run_cli("exam", "run", candidate["id"], "--project", PROJECT,
+                              "--json", expected=1)
+        self.assertEqual(result["outcome"], "not_eligible")
+        self.assertEqual(self.model.phases(), ["distill"])
+
     def test_cli_lifecycle_formal_lookup_and_changed_evidence_withdrawal(self):
+        self.env["AMEM_LEGACY_EXAM"] = "1"  # Explicit migration-only route.
         self.assertNotIn("AMEM_PUBLISH_MODE", self.env)  # exercise the staged default
         candidate, stored_source = self.stage_via_real_cli()
         candidate_id = candidate["id"]
@@ -404,6 +412,7 @@ class ExamAcceptanceTest(unittest.TestCase):
         self.assertEqual(self.rows("SELECT id FROM prepared_candidate", repo=other_repo), [])
 
     def test_wrong_blind_answer_cannot_write_formal_from_real_cli(self):
+        self.env["AMEM_LEGACY_EXAM"] = "1"  # Explicit migration-only route.
         candidate, _ = self.stage_via_real_cli()
         self.model.blind_answer = "蓝莓缓存清理不需要双人复核。"
         failed = self.run_cli("exam", "run", candidate["id"], "--json", expected=1)
@@ -419,6 +428,7 @@ class ExamAcceptanceTest(unittest.TestCase):
         self.assertEqual(list((self.repo / "knowledge" / "extracted").glob("*.md")), [])
 
     def test_failed_exam_rejects_promotion_and_batch_defaults_to_exam_only(self):
+        self.env["AMEM_LEGACY_EXAM"] = "1"  # Explicit migration-only route.
         candidate, _ = self.stage_via_real_cli()
         candidate_id = candidate["id"]
         self.model.exam_pass = False

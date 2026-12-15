@@ -95,6 +95,32 @@ class CandidateExamTest(unittest.TestCase):
 
         return complete
 
+    def test_evolution_only_sends_scope_matching_trusted_evidence(self):
+        from amem import evolution as evo
+        other = self._stage_candidate(
+            path="history/demo/chat.md",
+            summary="蓝莓发布包含 99 个阶段，且仅适用于生产环境。",
+            evidence="蓝莓发布有 99 个阶段，仅适用于生产环境。",
+            text="聊天密标记：蓝莓发布有 99 个阶段，仅适用于生产环境。",
+        )
+        with _index(self.repo) as db:
+            for row,value in ((self.candidate,"2"),(other,"99")):
+                db.execute("INSERT INTO evolving_claim VALUES(?,?,?,?,?)",
+                           (row["id"],"蓝莓发布","implementation:生产环境",value,0))
+        calls = []
+        refused = run_exam(self.repo,other["id"],completion=self._completion(calls))
+        self.assertEqual(refused["outcome"],"pending_evidence")
+        self.assertEqual(calls,[])
+        with _index(self.repo) as db:
+            db.execute("UPDATE source_trust SET kind='code', score=95 WHERE path=?",
+                       (self.candidate["source_path"],))
+        result = run_exam(self.repo,other["id"],completion=self._completion(calls))
+        self.assertEqual(result["outcome"],"confirmed",result)
+        self.assertEqual(calls,[])
+        with _index(self.repo) as db:
+            self.assertEqual(evo.bonus(db,"demo",other["id"]),0)
+            self.assertEqual(evo.bonus(db,"demo",self.candidate["id"]),.05)
+
     def test_v2_rejects_wrong_blind_answers_despite_unanimous_grader(self):
         for answer in (
             "99 个阶段，仅适用于生产环境",
