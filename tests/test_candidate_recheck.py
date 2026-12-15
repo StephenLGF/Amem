@@ -159,6 +159,7 @@ class CandidateRecheckTest(unittest.TestCase):
         self.assertTrue(shown["valid_pass"])
         self.assertIsNone(shown["publication"])
 
+    @patch.dict("os.environ", {"AMEM_LEGACY_EXAM": "1"})
     def test_cli_accepts_global_options_and_explicit_promote(self):
         candidate = self._stage()
         stdout = io.StringIO()

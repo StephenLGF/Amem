@@ -1,3 +1,4 @@
+from pathlib import Path
 import pathlib
 import tempfile
 import unittest
@@ -53,7 +54,28 @@ class AdmissionLoggingTest(unittest.TestCase):
                 self.assertEqual(db.execute("select count(*) from fact").fetchone()[0], 0)
                 self.assertEqual(db.execute("select count(*) from prepared_candidate").fetchone()[0], 2)
             self.assertFalse((repo / "knowledge/extracted").exists())
-            self.assertEqual(knowledge.answer("父事项还原", repo=repo, use_model=False)["mode"], "prepared_fallback")
+            self.assertEqual(knowledge.answer("父事项还原", repo=repo, use_model=False)["mode"], "fallback")
+            import json
+            import subprocess
+            from amem.mcp_server import call_tool
+            cli = subprocess.run([str(Path(__file__).resolve().parents[1] / "bin" / "amem"),
+                "search", "父事项还原", "--workspace", "demo", "--scope", "memory",
+                "--memory-repo", str(repo), "--json"], check=True, capture_output=True, text=True)
+            searched = json.loads(cli.stdout)["entries"]
+            self.assertTrue(any(item.get("quote") == quote and item["certified"] is False for item in searched))
+            mcp, is_error = call_tool("memory_search", {
+                "query": "父事项还原", "workspace": "demo", "scope": "memory"}, repo)
+            self.assertFalse(is_error)
+            self.assertEqual(mcp["entries"], searched)
+            wrong, _ = call_tool("memory_search", {
+                "query": "父事项还原", "workspace": "not-demo", "scope": "memory"}, repo)
+            self.assertFalse(wrong["entries"])
+            for row in searched:
+                (repo / row["source"]).write_text(quote + "\nA newer revision.")
+            stale, _ = call_tool("memory_search", {
+                "query": "父事项还原", "workspace": "demo", "scope": "memory"}, repo)
+            self.assertFalse(stale["entries"])
+
             r = next(iter(pipeline_report(repo, expected_agents=("codex", "tb"))["observations"].values()))
             self.assertEqual(r["ingest"]["codex"]["pending"]["events"], 2)
             self.assertEqual(r["expected_not_observed"], ["tb"])

@@ -40,9 +40,8 @@ class PreparedLookupTest(unittest.TestCase):
     def test_fallback_is_labeled_and_read_only(self):
         before = self.db.read_bytes()
         result = answer("事项还原", repo=self.repo, project="demo", use_model=False)
-        self.assertEqual(result["mode"], "prepared_fallback")
-        self.assertFalse(result["verified"])
-        self.assertIn("未过考", result["answer"])
+        self.assertEqual(result["mode"], "fallback")
+        self.assertFalse(result["evidence"][0]["certified"])
         self.assertEqual(result["evidence"][0]["source"], self.src)
         self.assertEqual(self.db.read_bytes(), before)
 
@@ -50,7 +49,8 @@ class PreparedLookupTest(unittest.TestCase):
         self.write("projects/demo.md", "- 正式知识：事项还原有专门的验收流程。")
         result = answer("事项还原", repo=self.repo, project="demo", use_model=False)
         self.assertNotEqual(result["mode"], "prepared_fallback")
-        self.assertFalse(any(row.get("knowledge_tier") == "prepared" for row in result["evidence"]))
+        self.assertTrue(any(row.get("source") == self.src for row in result["evidence"]))
+        self.assertTrue(any(row.get("source") == "projects/demo.md" for row in result["evidence"]))
 
     def test_quarantine_wrong_project_stale_and_nonliteral_are_hidden(self):
         self.assertEqual(find_prepared(self.repo, "事项还原", "other", 2), [])
@@ -70,7 +70,7 @@ class PreparedLookupTest(unittest.TestCase):
              patch("amem.knowledge._model_answer", return_value={"mode": "knowledge_gap"}), \
              patch("amem.acquisition.acquire") as acquire:
             result = answer("事项还原", repo=self.repo, project="demo", use_model=True)
-        self.assertEqual(result["mode"], "prepared_fallback")
+        self.assertEqual(result["mode"], "fallback")
         acquire.assert_not_called()
 
     def test_current_pending_requires_exact_prior_staging_audit(self):
@@ -92,6 +92,6 @@ class PreparedLookupTest(unittest.TestCase):
         from amem.mcp_server import call_tool, handle_message
         body, is_error = call_tool("memory_query", {"query": "事项还原", "project": "demo"}, self.repo)
         self.assertFalse(is_error)
-        self.assertEqual(body["mode"], "prepared_fallback")
+        self.assertEqual(body["mode"], "fallback")
         response = handle_message({"jsonrpc": "2.0", "id": 42, "method": "tools/list"}, self.repo)
         self.assertNotIn("history_sync", [tool["name"] for tool in response["result"]["tools"]])

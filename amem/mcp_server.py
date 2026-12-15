@@ -39,8 +39,7 @@ SERVER_INSTRUCTIONS = (
     "use_model=true can synthesize from deposited results; fallback code/doc excerpts are returned separately. "
     "Legacy auto_acquire and PR/card/history lookups are disabled. "
     "Source-owning agents should deposit evidence using amem ingest or amem submit. "
-    "For normal questions use memory_query. If official evidence is missing, AMem may return a local prepared-library "
-    "reference clearly marked unexamined, without promoting it or sending its contents to the model. "
+    "For normal questions use memory_query. AMem returns matching local evidence whether certified or not. "
     "Legacy tools memory_save/daily_log/docs_register remain for compatibility. "
     "Always call docs_search first when asked where a doc/PRD/table/PR is. Never store secrets."
 )
@@ -84,8 +83,8 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "memory_query",
         "description": (
-            "Search formal knowledge first. On a miss, matching prepared evidence is returned locally with "
-            "knowledge_tier=prepared and verified=false; this does not promote it or write anything. "
+            "Search the same local evidence as memory_search. "
+            "Certification is an independent score, not a separate library. "
             "Read-only, deposited evidence first; on a gap optionally read one preauthorized repository's code "
             "or one preauthorized requirement/design document, without writes or ingestion. "
             "Send code/doc material deliberately via an explicit Agent submission if it should be retained. "

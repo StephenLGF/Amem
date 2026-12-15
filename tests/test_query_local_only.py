@@ -21,7 +21,6 @@ class QueryLocalOnlyTests(unittest.TestCase):
             self.stop.enter_context(patch(name, side_effect=AssertionError("disallowed query side effect: " + name)))
         self.stop.enter_context(patch.object(knowledge, "model_configured", return_value=True))
         self.stop.enter_context(patch.object(knowledge, "_load_hints", return_value=[]))
-        self.stop.enter_context(patch.object(knowledge, "_prepared_answer", return_value=None))
         self.stop.enter_context(patch.object(knowledge, "_search_evidence", return_value=[]))
         self.stop.enter_context(patch.object(knowledge, "redact_text", side_effect=lambda text: text))
         self.stop.enter_context(patch.object(chat, "redact_text", side_effect=lambda text: text))

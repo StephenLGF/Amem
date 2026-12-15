@@ -45,6 +45,41 @@ class FormalSearchTests(unittest.TestCase):
     def hits(self, query=QUERY, **kwargs):
         return [item for item in self.search(query, **kwargs) if item["kind"] == "fact"]
 
+    def test_cli_ask_merges_and_bonus_requires_relevant_current_original(self):
+        import json
+        import subprocess
+
+        old = self.fact("legacy")
+        quote = "监听失败后用备用令牌恢复。"
+        staged = self.fact("new", quote=quote, state="awaiting_exam")
+        irrelevant = self.fact("wrong-topic", quote="计数器共有 99 个字段。", state="awaiting_exam")
+        from amem.candidate_stage import ensure_schema
+        from amem.evolution import schema
+        with knowledge._index(self.repo) as db:
+            ensure_schema(db)
+            schema(db)
+            for source, excerpt, name in ((staged, quote, "winner"),
+                                          (irrelevant, "计数器共有 99 个字段。", "other")):
+                fp = hashlib.sha256((self.repo / source).read_bytes()).hexdigest()
+                db.execute("""INSERT INTO prepared_candidate
+                    (id,origin,identity_key,source_path,fingerprint,project,summary,evidence,status,created_at)
+                    VALUES(?,'distill',?,?,?,?,?,?,'awaiting_exam','2026-12-15')""",
+                    (name, name, source, fp, "example", "监听恢复摘要", excerpt))
+                db.execute("INSERT INTO evolution_review VALUES(?,?,?)", (name, name, "fixture"))
+        cli = Path(__file__).resolve().parents[1] / "bin" / "amem"
+        result = subprocess.run([str(cli), "ask", QUERY, "--project", "example", "--no-llm",
+                                 "--memory-repo", str(self.repo), "--json"],
+                                check=True, text=True, capture_output=True)
+        evidence = json.loads(result.stdout)["evidence"]
+        self.assertEqual({r["source"] for r in evidence}, {old, staged})
+        self.assertTrue(all(r["certification_bonus"] == 0 for r in evidence))
+        with patch("amem.evolution.bonus", return_value=0.05):
+            hits = self.hits()
+            self.assertEqual([r["source"] for r in hits], [staged, old])
+            self.assertEqual([r["certified"] for r in hits], [True, False])
+            (self.repo / staged).write_text(quote + "\n新版本。")
+            self.assertEqual([r["source"] for r in self.hits()], [old])
+
     def test_formal_exposes_source_quote_with_project_and_scope(self):
         name = self.fact("valid")
         self.fact("other-project", project="other")
@@ -53,7 +88,8 @@ class FormalSearchTests(unittest.TestCase):
             self.assertEqual([item["source"] for item in entries], [name])
             self.assertEqual(entries[0]["quote"], QUOTE)
             self.assertEqual(entries[0]["project"], "example")
-            self.assertEqual(entries[0]["knowledge_tier"], "formal")
+            self.assertNotIn("knowledge_tier", entries[0])
+            self.assertFalse(entries[0]["certified"])
             self.assertEqual([item["source"] for item in self.hits("上次监听怎么恢复？", scope="memory")], [name])
             self.assertFalse(self.hits(scope="history"))
             self.assertFalse(self.hits(scope="docs"))

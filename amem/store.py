@@ -833,6 +833,7 @@ def _rank_search_results(results: list[dict[str, Any]], limit: int) -> list[dict
         key=lambda item: (
             -item["_rank_score"],
             _KIND_ORDER.get(item["kind"], 9) if not item["kind"].startswith("doc:") else 9,
+            -item.get("certification_bonus", 0.0),
             item["_order"],
         ),
     )
@@ -920,8 +921,8 @@ def _safe_existing_vault_file(repo: Path, relative: str) -> Path | None:
     return path
 
 
-def _formal_search_rows(repo: Path, query: str, project: str, limit: int) -> list[dict]:
-    """Read the official fact table, and verify current source evidence before recall."""
+def _knowledge_search_rows(repo: Path, query: str, project: str, limit: int) -> list[dict]:
+    """Merge compatible SQLite evidence tables without changing admission or storage."""
     import hashlib
     import sqlite3
     from functools import lru_cache
@@ -961,14 +962,13 @@ def _formal_search_rows(repo: Path, query: str, project: str, limit: int) -> lis
         if _safe_existing_vault_file(repo, ".amem/knowledge.sqlite3") is None:
             return []
         rules = _evaluation_rules(repo) if _evaluation_isolation_enabled() else {}
-        found = {1.0: [], 0.95: []}
-        seen = set()
+        seen = {}
         with _read_index(repo) as db:
             # FTS primes ranking; it is not an exclusive filter. Evidence-only
             # matches must remain discoverable even when no FTS term matches.
             tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             tokens = list(dict.fromkeys(t for t in (*exact, *concepts) if 3 <= len(t) <= 80))[:12]
-            official = """SELECT f.path,f.summary,f.evidence,s.fingerprint,s.project
+            official = """SELECT f.path,f.summary,f.evidence,s.fingerprint,s.project,NULL AS candidate
                           FROM fact f JOIN source s USING(path)
                           WHERE s.state='extracted' AND (?='' OR s.project=?)"""
             blocked = set()
@@ -985,25 +985,51 @@ def _formal_search_rows(repo: Path, query: str, project: str, limit: int) -> lis
                     rows = db.execute(official + " ORDER BY f.id DESC", (project, project))
             else:
                 rows = db.execute(official + " ORDER BY f.id DESC", (project, project))
-            for row in rows:
-                source, summary, quote, fingerprint, group = row
-                if (not all(isinstance(x, str) for x in row) or not summary.strip()
-                        or not quote.strip() or len(quote) > 900):
+            from itertools import chain
+            from amem.evolution import bonus
+            from amem.prepared_lookup import find_prepared
+
+            candidates = ()
+            if "prepared_candidate" in tables:
+                candidates = db.execute(
+                    """SELECT c.source_path,c.summary,c.evidence,c.fingerprint,c.project,c.id
+                       FROM prepared_candidate c JOIN source s
+                         ON s.path=c.source_path AND s.fingerprint=c.fingerprint AND s.project=c.project
+                       WHERE c.origin='distill' AND c.status IN ('awaiting_exam','promoted')
+                         AND s.state IN ('awaiting_exam','extracted') AND (?='' OR s.project=?)
+                       ORDER BY c.created_at DESC""", (project, project))
+            legacy = (
+                (r["source"], r["text"], r["quote"], r["fingerprint"], r["project"], None)
+                for r in find_prepared(repo, query, project, limit, legacy_only=True)
+            )
+            trust = {}
+            if "source_trust" in tables:
+                trust = {(p, fp): (sid, score) for p, fp, sid, score in db.execute(
+                    "SELECT path,revision,source_id,score FROM source_trust")}
+            reviewed = set()
+            if "evolution_review" in tables:
+                reviewed = {row[0] for row in db.execute("SELECT candidate FROM evolution_review")}
+            for source, summary, quote, fingerprint, group, candidate in chain(rows, candidates, legacy):
+                if (not all(isinstance(x, str) for x in (source, summary, quote, fingerprint, group))
+                        or not summary.strip() or not quote.strip() or len(quote) > 900):
                     continue
                 score = _formal_quote_score(quote, exact, concepts, ids)
-                if not score or len(found[score]) >= limit or (source, summary, quote) in seen:
-                    continue
-                if ((source, fingerprint) in blocked or _matched_evaluation_rule(repo, source, rules)
+                if (not score or (source, fingerprint) in blocked
+                        or _matched_evaluation_rule(repo, source, rules)
                         or quote not in source_text(source, fingerprint)):
                     continue
-                seen.add((source, summary, quote))
-                found[score].append({
+                sid, trust_score = trust.get((source, fingerprint), (source, None))
+                identity = (group, sid, fingerprint, " ".join(quote.split()))
+                cert = bonus(db, group, candidate) if candidate in reviewed else 0.0
+                if identity in seen and seen[identity]["certification_bonus"] >= cert:
+                    continue
+                seen[identity] = {
                     "source": source, "path": str(repo / source), "entry": one_line_summary(summary, 260),
-                    "quote": quote, "project": group, "knowledge_tier": "formal", "score": score,
-                })
-                if len(found[1.0]) >= limit:
-                    break
-        return (found[1.0] + found[0.95])[:limit]
+                    "quote": quote, "project": group, "source_revision": fingerprint,
+                    "score": score, "source_trust_score": trust_score,
+                    "certified": bool(cert), "certification_bonus": cert,
+                }
+        return sorted(seen.values(), key=lambda row: (-row["score"], -row["certification_bonus"]))[:limit]
     except (OSError, ValueError, RuntimeError, sqlite3.Error):
         return []
 
@@ -1231,7 +1257,7 @@ def search_memory(
         collect(exact=False)
 
     if limit and include_formal and raw_query and norm_scope in {"all", "memory"} and (not ws_filter or project):
-        for item in _formal_search_rows(repo, raw_query, project, source_limit):
+        for item in _knowledge_search_rows(repo, raw_query, project, source_limit):
             fields = dict(item)
             add("fact", fields.pop("source"), fields.pop("entry"), fields.pop("path"),
                 fields.pop("score"), fields)

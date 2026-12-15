@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sqlite3
 import sys
 from pathlib import Path
@@ -40,7 +41,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="amem exam",
         description=(
             "候选知识考试与受控晋级。考试默认只追加回执，不写正式事实；"
-            "只有显式 promote 或 batch --auto-promote 才可能晋级。"
+            "日常只做证据认证；旧晋级命令仅用于显式迁移。"
         ),
         epilog=(
             "按期复考须先用 recheck ID --every SECONDS 逐项加入计划，再用 batch --due-only 执行；"
@@ -187,6 +188,22 @@ def main(argv=None, *, completion=None) -> int:
     as_json = bool(args.json)
     action = args.action
     try:
+        legacy = os.getenv("AMEM_LEGACY_EXAM") == "1"
+        if not legacy and (
+            action == "promote"
+            or (action == "batch" and (args.auto_promote or args.due_only))
+            or (action == "recheck" and (args.interval_seconds is not None or args.disable_schedule))
+        ):
+            result = {
+                "ok": False, "action": action, "outcome": "legacy_disabled",
+                "reason": "此操作仅供显式旧库迁移维护；日常认证不晋级或安排定期复考",
+                "promoted": False, "formal_written": False,
+            }
+            if as_json:
+                _json_print(result)
+            else:
+                print(f"amem exam: {result['reason']}", file=sys.stderr)
+            return 1
         repo = resolve_memory_repo(args.memory_repo)
         if action == "list":
             if type(args.limit) is not int or not 0 <= args.limit <= 500:
@@ -215,6 +232,13 @@ def main(argv=None, *, completion=None) -> int:
                 "action": "promote",
             }
             result["ok"] = bool(result["promoted"])
+        elif action == "recheck" and not legacy:
+            # Direct, current-evidence adjudication; never replays a blind exam.
+            result = {
+                **run_exam(repo, args.candidate_id, project=args.project),
+                "action": "recheck",
+            }
+            result["ok"] = bool(result["passed"])
         elif action == "recheck":
             result = {
                 **recheck_candidate(

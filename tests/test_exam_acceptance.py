@@ -262,8 +262,8 @@ class ExamAcceptanceTest(unittest.TestCase):
             "ask", "蓝莓缓存如何清理？", "--keywords", "蓝莓 缓存清理",
             "--project", PROJECT, "--no-llm", "--json",
         )
-        self.assertEqual(prepared["knowledge_tier"], "prepared", prepared)
-        self.assertFalse(prepared["verified"])
+        self.assertTrue(any(item.get("quote") == EVIDENCE and item.get("certified") is False
+                            for item in prepared["evidence"]), prepared)
         self.assertEqual(self.rows("SELECT id FROM fact"), [])
 
         promoted = self.run_cli(

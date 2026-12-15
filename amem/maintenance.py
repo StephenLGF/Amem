@@ -221,7 +221,9 @@ def run_scheduled_rechecks(repo: Path, *, enabled: bool = False, limit: int = 3,
 
 
 def _scheduled_rechecks_enabled() -> bool:
-    return os.environ.get("AMEM_CANDIDATE_RECHECK", "0").strip().casefold() in {
+    return os.environ.get("AMEM_LEGACY_EXAM") == "1" and os.environ.get(
+        "AMEM_CANDIDATE_RECHECK", "0",
+    ).strip().casefold() in {
         "1", "true", "yes", "on",
     }
 

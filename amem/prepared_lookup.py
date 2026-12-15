@@ -26,7 +26,7 @@ def _inside_regular(root: Path, relative: str) -> Path | None:
     return candidate
 
 
-def find_prepared(repo: Path, query: str, project: str, limit: int) -> list[dict]:
+def find_prepared(repo: Path, query: str, project: str, limit: int, *, legacy_only: bool = False) -> list[dict]:
     """Only return current staged facts with exact surviving source evidence."""
     root = Path(repo).expanduser().resolve()
     index = _inside_regular(root, INDEX)
@@ -47,7 +47,7 @@ def find_prepared(repo: Path, query: str, project: str, limit: int) -> list[dict
         items = [{key:value for key,value in item.items() if key!="candidate_id"}
                  for item in payload.get("items", []) if isinstance(item, dict)]
         with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
-            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='prepared_candidate'").fetchone():
+            if not legacy_only and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='prepared_candidate'").fetchone():
                 db.row_factory = sqlite3.Row
                 items.extend(dict(row) for row in db.execute(
                     """SELECT c.source_path AS source,c.fingerprint,c.project,c.summary AS text,c.evidence AS quote,
@@ -115,7 +115,7 @@ def find_prepared(repo: Path, query: str, project: str, limit: int) -> list[dict
                 seen.add((source, text))
                 results.append({
                     "source": source, "project": group, "text": text,
-                    "quote": quote, "status": STATUS, "knowledge_tier": "prepared",
+                    "quote": quote, "fingerprint": digest, "status": STATUS, "knowledge_tier": "prepared",
                     "verified": False, "label": "已人工认证 · 预备库参考" if cert else LABEL,
                     "certification_bonus": cert,
                 })

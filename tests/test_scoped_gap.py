@@ -24,7 +24,6 @@ class ScopedGapTests(unittest.TestCase):
         for name in ("amem.acquisition.acquire", "amem.live_evidence.collect_live",
                      "amem.knowledge._index", "amem.knowledge._save_hints"):
             stack.enter_context(patch(name, side_effect=AssertionError("unapproved operation attempted")))
-        stack.enter_context(patch.object(knowledge, "_prepared_answer", return_value=None))
         stack.enter_context(patch.object(knowledge, "_load_hints", return_value=[]))
         self.local = stack.enter_context(patch.object(knowledge, "_search_evidence", return_value=[]))
 
