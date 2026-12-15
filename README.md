@@ -1,152 +1,39 @@
-# AMem 1.1.0 本地记忆
+# LLM + 我的记忆 >= 我
 
-**本版更新：** [来源可信评分、演变节点与无模型分歧认证](docs/source-trust-evolution.md)；[TB 父子任务热上下文](docs/hot-context.md)。
+**AMem 1.x** 是给多个 Agent 共用的本地记忆，不依赖 Elasticsearch。「我的记忆」不是模型记得我是谁，而是我做过什么、为什么这么决定、后来哪些做法被验证或推翻。
 
-日常只需记住三个入口：**问用 `ask`，交结构化记录用 `submit`，交原始文件用 `ingest`。**
+- **Codex 对话**：一次排查试过什么、排除了什么、最后为什么选这个方案。
+- **飞书对话**：团队明确确认过的需求或决策。对话是来源，不能仅凭一段聊天认定结论正确。
+- **代码、文档和日报**：某个版本实际实现了什么、设计依据是什么、今天交付了什么。
 
-| 我要做什么 | 用哪个入口 |
+## 核心设计
+
+| 机制 | 怎么工作 |
 | --- | --- |
-| 问一个记忆问题 | `amem ask "问题" --project 项目`；MCP 用 `memory_query` |
-| 提交一条可独立理解的记录 | `amem submit --file 记录.json`，格式见 `amem submit --help` |
-| 交一份尚未提炼的本地文件 | `amem ingest 文件 --project 项目 --agent 来源` |
+| 采集 | 来源 Agent 选取有权共享、值得保留的材料，调用 `amem ingest`，注明项目和来源。AMem 脱敏后登记入队；不主动拉取群聊或会话历史。 |
+| 提炼 | `distill` 用模型生成可回指原文的片段，附摘要、关键词、日期和出处。首次提炼记录来源可信度；提炼时间不同于事件发生或知识生效的时间。 |
+| 检索 | Markdown 原文留在本机，可用 Obsidian 查看。SQLite 统一检索有原文依据的片段，提炼后就能搜，不等认证。`search` 不调用模型；`ask` 可以用模型综合回答。 |
+| 演变与认证 | 有可信代码或正式文档证明前后变更，就记录演变。不明原因的多来源分歧才用 `amem exam run` 直接核对证据；不跑模型考试，认证只加分，不晋级。证据不足时保留分歧。 |
+| 热上下文 | 启用兼容的任务适配器后，按父任务和子任务 ID 共享目标、阻塞和下一步。它只用于即时交接，不替代长期记忆，也不广播完整对话。 |
 
-## 本机使用
+## 依赖与快速上手
 
-需要 Python 3.9 或更新版。下载或克隆代码后，在源码目录运行：
+需要 Python **3.9+**（含标准库 SQLite）、Bash；用 Git 获取源码。Obsidian 可选。只查已有证据不需要模型；提炼或生成综合回答需要能访问的 OpenAI 兼容模型。只有补读指定飞书／Lark 文档时，才需要已登录且有权限的 `lark-cli`。
 
 ```sh
+git clone --branch 1.0 https://github.com/StephenLGF/Amem.git
+cd Amem
 export PATH="$PWD/bin:$PATH"
-export AMEM_REPO="$HOME/amem-vault"
-amem --help
-```
-
-首次有效提交会创建所需的目录。把源码仓和知识库分开；不要把真实输入、密钥或本机配置提交到 Git。定时任务由部署者配置，见[定时提炼和检索回归](docs/scheduling.md)。
-
-### 配置模型
-
-`amem setup` 用于交互配置 LLM，可选 Moark 或其他 OpenAI 兼容服务（含本机服务）。输入 API Base URL、模型名和可选 API Key；密钥不回显，本机配置文件权限为 `0600`，不提交到 Git。已有配置默认保留，`AMEM_LLM_*` 环境变量优先。配置不会发起网络测试；自动化应通过密钥管理器注入环境变量，不要把密钥当命令参数。只使用本地查询时不必配置模型。
-
-```sh
+amem --version
 amem setup
-amem setup --help
+amem ingest ./notes.md --project demo --agent codex
+amem distill --project demo --limit 1
+amem search "缓存" --scope memory --workspace demo --json
+amem ask "缓存失效后怎么排查？" --project demo --llm
 ```
 
-## 内测快速上手（给来源 Agent）
+将 `notes.md` 换成有权提交的本地材料，搜索词换成材料里的词。默认知识库是 `~/agent-memory`；可用 `AMEM_REPO` 指定独立试用目录。要登记结构化事实或补充人工确认，用 `amem submit --file 记录.json`。
 
-1. 先确认你拿到的是用户授权、自己能解释来源的材料，并选对项目。文件进入共享库之前仍应删去凭据、私密信息和无关段落；不要提交整份原生聊天记录。
-2. 由来源 Agent 主动提交，不让 AMem 回头拉取：
+Agent 客户端可挂载 stdio MCP：命令填本机 `amem` 的绝对路径，参数填 `["mcp"]`。找证据用 `memory_search`，需要综合回答用 `memory_query`。
 
-   ```sh
-   amem ingest ./testrun-notes.md --project demo-project --agent codex
-   amem status --pipeline --expected-agents codex --json
-   ```
-
-   将 `codex` 换为实际来源，例如 `claude`、`cursor`、`antigravity`、`dsh` 或 `tb`。接收回执表示文件已登记或此前已接收，不代表已经提炼或认证。
-
-3. 已经能写成一条独立记录时，用统一 JSON 入口。下面是沙盒演示；正常使用时替换为真实日期、稳定键和可复查的证据引用。把它保存为 `entry.json`，然后提交：
-
-   ```json
-   {
-     "kind": "daily",
-     "agent": "codex",
-     "project": "demo-project",
-     "key": "test-plan-smoke-2026-01-15",
-     "date": "2026-01-15",
-     "title": "核对测试计划列表刷新",
-     "summary": "人工核对了本轮两条用例的刷新回执。",
-     "status": "done",
-     "evidence": [{"type": "file", "ref": "reports/test-plan-smoke.md"}]
-   }
-   ```
-
-   ```sh
-   amem submit --file ./entry.json --json
-   ```
-
-   部署内测前先让人查看原证据、日期、项目和结论，再提交可直接观察的记录。普通 Agent 的回复或字段不是人工确认。若结论还在推断阶段，设 `claim_kind: inferred`，或使用 `learn` / `remember` 记录待核实内容。字段见 `amem submit --help`。同一条记录重交沿用稳定的 `key`，不要靠改键制造重复条目。
-
-## 统一检索和问答
-
-`amem ask` 默认在已配置模型时让模型理解提问：它自行决定查哪些资料，给出带引用编号的结论；问题含糊、引用不足或证据不够时明确说「资料不足」，不编答案。未配置模型或加 `--no-llm` 时退回本地检索，此模式**只给证据、不生成结论**，输出会标 `evidence_only` 并写明「未生成结论」，别把证据列表当答案。
-
-CLI 的 `search`、`ask` 与 MCP 的 `memory_search`、`memory_query` 共用本地证据检索。证据可回指原文即能检索；认证不是门槛。认证仅在相关结果之间加权。旧数据继续可查，但曾经晋级不等于新认证。
-
-只查已由其他 Agent 提交的本地资料，不启用模型：
-
-```sh
-amem ask "测试计划详情为什么没有刷新？" --project demo-project --no-llm
-```
-
-MCP 传 use_model: false 可关闭模型；ask/chat 的 --llm 或 MCP use_model: true 让已配置模型归纳库内证据。缺证时，ask/chat 可用 --repo 指定本机 Git 根目录读取代码，或用 --doc 指定一篇飞书/Lark 需求或设计文档。MCP 的 repo/document 只能引用本机配置中预授权的精确路径/URL。两种补证都不自动写库，其原文或候选可由负责的 Agent 用 amem ingest/submit 显式提交后再提炼和验收。不会拉取群消息、历史、PR、卡片或任意网页，旧参数不能恢复该行为。直接找原文用 amem search 或 memory_search；命中不等于已过考。
-
-问问题时最好带项目名、模块与可观察行为；如果长问句没有命中，缩短成辨识度高的词组后再核对原文：
-
-```sh
-amem ask "测试计划详情为什么没有刷新？" --project demo-project --keywords "测试计划 刷新" --no-llm
-amem ask "刷新是在哪里触发的？" --project demo-project --no-llm --repo "$(pwd -P)"
-# DOC_URL 由使用者先设为有权访问的那一篇飞书/Lark HTTPS 链接。
-amem ask "需求规定何时刷新？" --project demo-project --no-llm --doc "${DOC_URL:?请先设置文档链接}"
-```
-
-`--repo` 示例须从要查的本机 Git 根目录运行；`--doc` 需要当前客户端已有访问权及可用的本机 `lark-cli`。二选一。显式文档补证仍会发起一次只读 Lark 请求，`--no-llm` 不是断网模式。
-
-### MCP 客户端
-
-以 stdio 启动 `amem mcp`。下面是常见客户端的配置形状，路径和 URL 都是占位值；不需要补证时，省略两项 `AMEM_QUERY_*` 授权。使用绝对可执行文件路径（若客户端 PATH 找得到 `amem`，也可用命令名）。
-
-```json
-{
-  "mcpServers": {
-    "amem": {
-      "command": "/absolute/path/to/amem",
-      "args": ["mcp"],
-      "env": {
-        "AMEM_REPO": "/absolute/path/to/memory-vault",
-        "AMEM_QUERY_CODE_ROOTS": "/absolute/path/to/approved-git-root",
-        "AMEM_QUERY_DOCUMENTS": "<exact-authorized-document-url>"
-      }
-    }
-  }
-}
-```
-
-读用 `memory_query`，例如传 `{"query":"测试计划如何刷新？","project":"demo-project","use_model":false}`；仅在必要时额外传已授权的 `repo` 或 `document`，不要授权父目录、整站或通配 URL。多个 Git 根按系统路径分隔符连接，多个文档 URL 用空白分隔。结构化提交用 `memory_submit`，参数与 CLI JSON 同一套。MCP 不替代 Git 路径权限和文档客户端的授权。
-
-## 提交和归档
-
-- `submit` 用来交结构化记录。经人核对、有明确日期且可以直接观察的日报事件，以及可回查的资产定位事实（如文档的用途和位置），提交时附来源，经 AMem 校验格式与路由后直写。来源引用不等于证明其真伪，直写也不等于通过知识考试。
-- 归纳、推断、预测，以及 `learn`、`remember` 所提交的知识，先按待核实内容保存（日报或资产记录含推断时可标记 `claim_kind: inferred`）；仅当证据可核对时才参与统一检索。认证只加分，不搬记录，模型或 TB 自报「已确认」不算认证。
-- `daily` 可传 `priority: high` 并附 `session` 证据，让原始对话优先进入待提炼队列；高优只改变提炼顺序。可观察日报事件仍按原规则记录，对话中的可复用结论先提炼；只有无法用可信转变解释的多来源分歧才做证据认证。
-- `ingest` 面向 Agent 提交尚未提炼的本地原始文件：脱敏暂存、排到待提炼队列，不直接当作可检索结论，也不会开考。日常无需手动跑后台归档。
-### 证据排异与认证
-
-提炼后无需晋级。只有缺少可信转变解释的多来源分歧才需要排异：`amem exam run 候选ID --json`。明确代码或正式文档支持某结论才给它加分；不足则待补证。重核使用 `amem exam recheck 候选ID --json`，不跑模型。详见 [来源评分和演变](docs/source-trust-evolution.md)。
-
-保留原预备候选、正式事实、发布审计及旧回执；新版不会删表、搬记录或把旧回执转成新认证。回退到旧程序仍可读取这些数据。旧晋级和定期复考仅供管理员显式迁移，需要 `AMEM_LEGACY_EXAM=1`（定时旧复考另外要求 `AMEM_CANDIDATE_RECHECK=1`），不要在常规服务开启。
-
-## 定时提炼和固定检索回归
-
-- 定时提炼只消费 `amem ingest` 等已登记在 `sessions/inputs/` 内的待处理来源，跨天仍待处理的会继续；已处理记录不会再次被同一定时任务提炼。已配置的 TB 后端负责提炼，有效证据进入统一检索，无需认证或晋级。无合格待处理输入时不发起 TB 工作。
-- 定期 `self_exam` 目前只运行固定检索回归，检验已设定问题的证据检索行为；它不负责逐条审查新候选，不给候选判真实通过或触发晋级。用户仍可按既有授权显式运行维护命令，但定时工作不会自动拉历史、扫描旧档案或清理旧积压。
-
-## 看每一步有没有跑
-
-Agent 提交文件时带上 `--agent codex`（或设置 `AMEM_AGENT`）。例如：
-
-```sh
-amem ingest 对话.md --project demo-project --agent codex
-amem status --pipeline --since 2026-12-14 --expected-agents codex,dsh --json
-```
-
-日志只保留时间、已知 Agent 标签、项目短名、来源散列、来源日期、后端、阶段和结果，不写原文、题干或答案。报表把没有观测到的预期 Agent 与仍待处理的来源日期分开（连一条回执都没有的当天也会显示）。没写日志不等于失败；历史队列快照是当前状态，旧数据不会伪造历史调用。
-
-日报、资产记录使用 `admit`，提炼使用 `prepare`。认证仅影响同等相关结果的排序，不改写长期记录；固定检索回归也不是认证。
-
-
-## 内测已知限制
-
-- 正式环境中其他 Agent 的实机提交回执、真实企业飞书/Lark 文档授权尚待联调。单条问题能用不代表整个客户端或企业权限已经打通；先用无敏感信息的单条样例验证。
-- 自然中文长问句的召回还没有全面验证。优先带项目，并用短关键词或明确的证据链接复核；检索不到不代表没有这段历史。
-- 旧历史库不会自动拉取；过去归档和老架构留下的内容可能有重复、陈旧或错项目，不承诺无噪。先核对来源和日期，不能把无证据认证的参考当作确定答案。
-
-- 日报支持「今日日报」「今天的日报」和显式日期。带日期的技术问题仍走普通检索；可用 `amem ask '2026-01-15 日报' --no-llm` 明确日期。
+进一步阅读：[来源评分和演变](docs/source-trust-evolution.md) · [指定文档与代码补证](docs/active-acquisition.md) · [定时提炼与回归](docs/scheduling.md) · [1.1.0 发布说明](docs/release-1.1.0.md)
