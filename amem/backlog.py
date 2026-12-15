@@ -344,6 +344,7 @@ def distill_history(repo: Path, *, before: str, day: date | str, decision: Capac
     rows, daily_used, _ = _claim(repo, before, day, decision, config, now)
     from amem.knowledge import _is_working_material, _publish_mode
     awaiting_exam = skipped = 0
+    indexed_paths: set[str] = set()
     from amem.pipeline_log import record_event
     workers = min(len(rows), decision.concurrency, concurrency or decision.concurrency)
     for row, facts, error in _source_results(repo, rows, completion, max(1, workers)):
@@ -403,6 +404,7 @@ def distill_history(repo: Path, *, before: str, day: date | str, decision: Capac
             if staged:
                 record_event(repo, "prepare", **log_fields, outcome="staged", count=len(staged))
                 awaiting_exam += 1
+                indexed_paths.add(row["path"])
                 details.extend({"source": row["path"], "project": row["project"], **fact}
                                for fact in staged)
             else:
@@ -437,7 +439,14 @@ def distill_history(repo: Path, *, before: str, day: date | str, decision: Capac
 
     with _index(repo) as db:
         counts = _retry_counts(db, before, config, now)
+    es_status = {}
+    if indexed_paths:
+        from amem.index_service import sync_paths
+        try:
+            sync_paths(repo, sorted(indexed_paths))
+        except (RuntimeError, OSError, ValueError, sqlite3.Error):
+            es_status["es_sync_warning"] = "增量 ES 写入未完成；可使用 amem index sync 重试"
     return {"mode": "llm", "extracted": 0, "awaiting_exam": awaiting_exam, "skipped": skipped,
             "processed": awaiting_exam + skipped, "facts": [], "candidates": details, "errors": errors,
             "claimed": len(rows), "daily_used": daily_used,
-            "concurrency": max(1, workers) if rows else 0, **counts}
+            "concurrency": max(1, workers) if rows else 0, **counts, **es_status}

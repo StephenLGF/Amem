@@ -43,17 +43,22 @@ class AdmissionLoggingTest(unittest.TestCase):
             with patch.object(knowledge, "model_configured", return_value=True), patch.object(knowledge, "_extract", return_value=[draft]):
                 daily = knowledge.distill(repo, limit=1)
             self.assertEqual((daily["processed"], daily["extracted"], daily["prepared_candidates"]), (1, 0, 1))
-            with patch.object(backlog, "_source_results", side_effect=lambda _repo, rows, _completion, _workers:
-                              [(row, [draft], None) for row in rows]):
+            with patch("amem.index_service.sync_paths") as sync_es, patch.object(
+                backlog, "_source_results", side_effect=lambda _repo, rows, _completion, _workers:
+                [(row, [draft], None) for row in rows]
+            ):
                 past = backlog.distill_history(repo, before="2099-01-01", day="2099-01-02",
                     now=18000, decision=backlog.CapacityDecision("ready", 1, 1, 1, "fixture"),
                     completion=lambda *_: {})
             self.assertEqual((past["processed"], past["extracted"], past["awaiting_exam"]), (1, 0, 1))
+            sync_es.assert_called_once_with(repo, [past["candidates"][0]["source"]])
             with knowledge._index(repo) as db:
                 self.assertEqual(db.execute("select count(*) from fact").fetchone()[0], 0)
                 self.assertEqual(db.execute("select count(*) from prepared_candidate").fetchone()[0], 2)
             self.assertFalse((repo / "knowledge/extracted").exists())
-            self.assertEqual(knowledge.answer("父事项还原", repo=repo, use_model=False)["mode"], "prepared_fallback")
+            found = knowledge.answer("父事项还原", repo=repo, use_model=False)
+            self.assertTrue(any(row.get("quote") == quote and not row.get("certified", row.get("verified", False))
+                                for row in found["evidence"]), found)
             r = next(iter(pipeline_report(repo, expected_agents=("codex", "tb"))["observations"].values()))
             self.assertEqual(r["ingest"]["codex"]["pending"]["events"], 2)
             self.assertEqual(r["expected_not_observed"], ["tb"])

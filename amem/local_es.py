@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import stat
@@ -9,7 +10,7 @@ from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
-from amem.elastic import ElasticConfigError, _ElasticClient
+from amem.elastic import ElasticConfigError, _ElasticClient, _validate_base_url
 
 _ALLOWED_URL = "http://127.0.0.1:19200"
 _MAX_CONFIG_BYTES = 16 * 1024
@@ -67,7 +68,7 @@ def _no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
-def _credential(home: Path) -> str | None:
+def _credential(home: Path) -> dict[str, str] | None:
     try:
         payload = _open_config(home)
     except FileNotFoundError:
@@ -82,13 +83,30 @@ def _credential(home: Path) -> str | None:
         config = json.loads(payload.decode("utf-8"), object_pairs_hook=_no_duplicates)
     except (UnicodeError, json.JSONDecodeError, RecursionError):
         raise _invalid() from None
-    if not isinstance(config, dict) or set(config) != {"url", "api_key"} or config["url"] != _ALLOWED_URL:
+    return _validate_profile(config)
+
+
+def _validate_profile(config: Any) -> dict[str, str]:
+    if not isinstance(config, dict):
         raise _invalid()
-    key = config["api_key"]
-    if (not isinstance(key, str) or not 1 <= len(key) <= _MAX_API_KEY
-            or any(not 33 <= ord(character) <= 126 for character in key)):
-        raise _invalid()
-    return key
+    if set(config) == {"url", "api_key"} and config["url"] == _ALLOWED_URL:
+        key = config["api_key"]
+        if (isinstance(key, str) and 1 <= len(key) <= _MAX_API_KEY
+                and all(33 <= ord(c) <= 126 for c in key)):
+            return config
+    if set(config) == {"url", "username", "password"}:
+        url, username, password = (config[k] for k in ("url", "username", "password"))
+        if (all(isinstance(x, str) for x in (url, username, password))
+                and 1 <= len(url) <= 1024
+                and 1 <= len(username) <= 200 and ":" not in username
+                and 1 <= len(password) <= 1024
+                and not any(ord(c) < 32 or ord(c) == 127 for c in username + password)):
+            try:
+                if _validate_base_url(url) == url:
+                    return config
+            except ElasticConfigError:
+                pass
+    raise _invalid()
 
 
 def for_repo(repo: Path, backend: Any) -> Any:
@@ -99,14 +117,17 @@ def for_repo(repo: Path, backend: Any) -> Any:
     home = Path.home()
     if repo.resolve() != (home / "agent-memory").resolve():
         return backend
-    key = _credential(home)
-    if key is None:
+    profile = _credential(home)
+    if profile is None:
         return backend
 
     # Keep credentials out of object fields and all public result contracts.
     class _LocalClient(_ElasticClient):
         def _auth_headers(self) -> dict[str, str]:
-            return {"Authorization": "ApiKey " + key}
+            if "api_key" in profile:
+                return {"Authorization": "ApiKey " + profile["api_key"]}
+            value = (profile["username"] + ":" + profile["password"]).encode("utf-8")
+            return {"Authorization": "Basic " + base64.b64encode(value).decode("ascii")}
 
     class _Backend:
         @staticmethod
@@ -115,18 +136,22 @@ def for_repo(repo: Path, backend: Any) -> Any:
 
         @staticmethod
         def rebuild(documents, *, alias: str):
-            return _LocalClient(_ALLOWED_URL, alias=alias).rebuild(documents)
+            return _LocalClient(profile["url"], alias=alias).rebuild(documents)
 
         @staticmethod
         def sync(documents, *, alias: str):
-            return _LocalClient(_ALLOWED_URL, alias=alias).sync(documents)
+            return _LocalClient(profile["url"], alias=alias).sync(documents)
+
+        @staticmethod
+        def upsert(documents, *, alias: str):
+            return _LocalClient(profile["url"], alias=alias).upsert(documents)
 
         @staticmethod
         def search(query: str, *, alias: str, **kwargs):
-            return _LocalClient(_ALLOWED_URL, alias=alias).search(query, **kwargs)
+            return _LocalClient(profile["url"], alias=alias).search(query, **kwargs)
 
         @staticmethod
         def search_ranked(query: str, *, alias: str, **kwargs):
-            return _LocalClient(_ALLOWED_URL, alias=alias).search_ranked(query, **kwargs)
+            return _LocalClient(profile["url"], alias=alias).search_ranked(query, **kwargs)
 
     return _Backend()

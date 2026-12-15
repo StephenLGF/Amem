@@ -1582,6 +1582,7 @@ def distill(repo: Path, limit: int | None = 3, project: str = "", *,
     errors = []
     failures = []
     failure_diagnostics = []
+    indexed_paths = set()
     for row, outcome in _incremental_source_results(repo, rows, completion, concurrency, ingested_only=ingested_only):
         prepared_candidates += len(outcome["facts"])
         source_parts = row["path"].split("/")
@@ -1612,12 +1613,22 @@ def distill(repo: Path, limit: int | None = 3, project: str = "", *,
             errors.append({"source": row["path"], "error": str(error)})
         elif outcome["completed"]:
             completed += 1
+            indexed_paths.add(row["path"])
+    es_sync_warning = ""
+    if indexed_paths:
+        from amem.index_service import sync_paths
+        try:
+            sync_paths(repo, sorted(indexed_paths))
+        except (RuntimeError, OSError, ValueError, sqlite3.Error):
+            es_sync_warning = "增量 ES 写入未完成；可使用 amem index sync 重试"
     report = {
         "mode": "llm", "extracted": 0, "processed": completed,
         "prepared_candidates": prepared_candidates, "errors": errors,
         "failures": failures, "failure_diagnostics": failure_diagnostics,
         **status(repo),
     }
+    if es_sync_warning:
+        report["es_sync_warning"] = es_sync_warning
     if skipped:
         report["skipped"] = skipped
     if include_details:

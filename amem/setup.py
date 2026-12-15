@@ -8,6 +8,7 @@ import stat
 import sys
 import tempfile
 import warnings
+from pathlib import Path
 
 from amem.llm import ModelError, _model_config_path, _validate_base
 
@@ -57,16 +58,68 @@ def _write_config(path, expected, config):
             pass
 
 
+def _setup_es():
+    from amem.elastic import ElasticConfigError, _validate_base_url
+    from amem.local_es import _ALLOWED_URL, _credential, _validate_profile
+
+    home = Path.home().resolve()
+    path = home / ".local/share/amem-es/client.json"
+    try:
+        if path.parent.resolve() != path.parent:
+            raise ModelError("拒绝使用经过符号链接的配置目录")
+        old = _credential(home) or {}
+        expected, disk = _load_owned_regular(path)
+        if disk != old:
+            raise ModelError("配置已变更，请重试")
+        default_url = old.get("url", _ALLOWED_URL)
+        target = _validate_base_url(input("ES URL（回车保留现有地址；仅本机地址）：").strip() or default_url)
+        previous_user = old.get("username", "elastic")
+        user = input("ES 用户名（回车保留，首次默认 elastic）：").strip() or previous_user
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", getpass.GetPassWarning)
+            password = getpass.getpass("ES 密码（不回显，回车保留同一地址和用户的凭证）：")
+        if password:
+            config = _validate_profile({"url": target, "username": user, "password": password})
+        elif old and target == default_url and user == previous_user:
+            print("已保留现有 ES 配置。")
+            return 0
+        else:
+            raise ModelError("首次配置或变更地址／用户名时，请输入密码")
+        _write_config(path, expected, config)
+    except (KeyboardInterrupt, EOFError, getpass.GetPassWarning):
+        print("\n配置已取消；未写入。", file=sys.stderr)
+        return 2
+    except (OSError, ValueError, UnicodeError, ElasticConfigError, ModelError):
+        print("ES 配置未保存：请检查同机 URL、用户名、密码与配置文件权限。", file=sys.stderr)
+        return 2
+    print("已保存本机 ES 配置（未联网测试）。显式 AMEM_ES_URL 环境变量优先。")
+    return 0
+
+
 def main(argv):
     parser = argparse.ArgumentParser(
         prog="amem setup",
-        description="交互设置 OpenAI 兼容模型。只写本机配置，不联网测试。",
+        description="交互设置 OpenAI 兼容模型或本机 Elasticsearch。只写本机配置，不联网测试。",
         epilog="非交互：用进程环境提供 AMEM_LLM_BASE_URL、AMEM_LLM_MODEL、AMEM_LLM_API_KEY；请通过密钥管理器注入密钥，不要把它放在命令行。",
     )
-    parser.parse_args(argv)
+    parser.add_argument("target", nargs="?", choices=("llm", "es"))
+    args = parser.parse_args(argv)
     if not (sys.stdin.isatty() and sys.stderr.isatty()):
-        print(parser.epilog, file=sys.stderr)
+        print(parser.epilog if args.target != "es" else "需要交互终端；不会从管道读取密码。", file=sys.stderr)
         return 2
+    target = args.target
+    if target is None:
+        try:
+            choice = input("配置项：1) 模型（LLM）  2) Elasticsearch（URL／用户名／密码） [1]：").strip() or "1"
+        except (EOFError, KeyboardInterrupt):
+            print("\n配置已取消；未写入。", file=sys.stderr)
+            return 2
+        target = {"1": "llm", "llm": "llm", "2": "es", "es": "es"}.get(choice.lower())
+        if target is None:
+            print("请选择 1 或 2；未写入。", file=sys.stderr)
+            return 2
+    if target == "es":
+        return _setup_es()
     path = _model_config_path()
     try:
         if path.parent.resolve() != path.parent:

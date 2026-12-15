@@ -59,6 +59,26 @@ class IndexServiceTests(unittest.TestCase):
             result = list(evidence.documents(db, self.repo))
         return [dict(item, source_day="2026-01-01") for item in result]
 
+    def test_distilled_snippet_upsert_without_exam_and_stale_rejection(self):
+        from amem.candidate_stage import stage_extracted
+        quote = "断线恢复沿用原游标。"
+        relative = self.add_fact("unchecked", quote=quote, state="awaiting_exam")
+        with knowledge._index(self.repo) as db:
+            row = db.execute("SELECT * FROM source WHERE path=?", (relative,)).fetchone()
+            stage_extracted(db, row, {"summary": quote, "keywords": "恢复", "evidence": quote})
+        with patch("amem.elastic.enabled", return_value=True), patch("amem.elastic.upsert") as upsert:
+            self.assertEqual(index_service.sync_paths(self.repo, [relative]), 1)
+        sent, = upsert.call_args.args[0]
+        remote = dict(sent, match_field="fragment", es_score=1.)
+        with patch("amem.elastic.enabled", return_value=True), patch(
+                "amem.elastic.search_ranked", return_value=[dict(remote, quote="伪造"), remote]):
+            match, = index_service.search_ranked_index(self.repo, "断线恢复", project="demo")
+            self.assertFalse(match["certified"])
+            self.assertEqual(match["quote"], quote)
+            self.assertEqual(index_service.search_ranked_index(self.repo, "断线恢复", project="other"), [])
+            (self.repo / relative).write_text("revised", encoding="utf-8")
+            self.assertEqual(index_service.search_ranked_index(self.repo, "断线恢复", project="demo"), [])
+
     def test_rebuild_sync_and_status_share_real_evidence_documents(self) -> None:
         self.add_fact("UNPUBLISHED_FULL_SOURCE_MARKER")
         with (

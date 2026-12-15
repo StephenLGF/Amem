@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sqlite3
 import sys
 from pathlib import Path
@@ -36,19 +37,15 @@ def _common(parser: argparse.ArgumentParser, *, nested: bool = False) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
+    legacy = os.environ.get("AMEM_LEGACY_EXAM", "").strip() == "1"
     parser = argparse.ArgumentParser(
-        prog="amem exam",
-        description=(
-            "候选知识考试与受控晋级。考试默认只追加回执，不写正式事实；"
-            "只有显式 promote 或 batch --auto-promote 才可能晋级。"
-        ),
-        epilog=(
-            "按期复考须先用 recheck ID --every SECONDS 逐项加入计划，再用 batch --due-only 执行；"
-            "定时维护只有设置 AMEM_CANDIDATE_RECHECK=1 才启用，默认关闭。"
-        ),
+        prog="amem certify",
+        description="可核验的分歧证据认证。认证只加分，不晋级。",
+        epilog="旧迁移入口已启用。" if legacy else None,
     )
     _common(parser)
-    commands = parser.add_subparsers(dest="action", required=True)
+    names = "list,run,show,recheck,batch" + (",promote" if legacy else "")
+    commands = parser.add_subparsers(dest="action", required=True, metavar="{" + names + "}")
 
     listed = commands.add_parser("list", help="列出候选及最新考试状态（只读）")
     _common(listed, nested=True)
@@ -60,12 +57,12 @@ def build_parser() -> argparse.ArgumentParser:
     listed.add_argument("--offset", type=int, default=0, help="跳过前 N 项，默认 0")
 
     for action, help_text in (
-        ("run", "对一项候选执行三次独立模型调用；不晋级"),
-        ("show", "查看一项候选、回执和晋级/撤回审计（只读）"),
+        ("run", "直接依据可信代码或文档认证；默认不调用模型"),
+        ("show", "查看证据及历史回执（只读）"),
         ("promote", "显式晋级；事务内复验最新有效通过回执"),
-        ("recheck", "重新读取原文并复考；必要时仅撤回该候选事实"),
+        ("recheck", "重新核对原文和当前证据"),
     ):
-        command = commands.add_parser(action, help=help_text)
+        command = commands.add_parser(action, **({"help": help_text} if action != "promote" or legacy else {}))
         _common(command, nested=True)
         command.add_argument("candidate_id", metavar="ID", help="预备候选 ID")
         if action != "show":
@@ -77,14 +74,14 @@ def build_parser() -> argparse.ArgumentParser:
             schedule = command.add_mutually_exclusive_group()
             schedule.add_argument(
                 "--every", dest="interval_seconds", type=int, metavar="SECONDS",
-                help="本次复考后，将此候选显式加入每 N 秒复考计划",
+                help="本次复考后，将此候选显式加入每 N 秒复考计划" if legacy else argparse.SUPPRESS,
             )
             schedule.add_argument(
                 "--no-schedule", dest="disable_schedule", action="store_true",
-                help="本次复考后停用该候选的按期复考计划",
+                help="本次复考后停用该候选的按期复考计划" if legacy else argparse.SUPPRESS,
             )
 
-    batch = commands.add_parser("batch", help="限量考试；默认不晋级，也可只执行已到期的显式复考计划")
+    batch = commands.add_parser("batch", help="批量核对证据；默认不晋级")
     _common(batch, nested=True)
     batch.add_argument("--project", default="", help="只处理指定项目")
     batch.add_argument(
@@ -93,11 +90,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     batch.add_argument(
         "--auto-promote", action="store_true",
-        help="仅对本轮新产生且仍最新有效的通过回执尝试受控晋级；冲突仍会拒绝",
+        help="仅对本轮新产生且仍最新有效的通过回执尝试受控晋级；冲突仍会拒绝" if legacy else argparse.SUPPRESS,
     )
     batch.add_argument(
         "--due-only", action="store_true",
-        help="只处理逐项登记且已到期的复考计划；不扫描旧历史、不自动晋级",
+        help="只处理逐项登记且已到期的复考计划；不扫描旧历史、不自动晋级" if legacy else argparse.SUPPRESS,
     )
     batch.add_argument("--operator", default="local-exam-batch", help="仅用于本地审计的操作者标记")
     return parser
@@ -188,6 +185,22 @@ def main(argv=None, *, completion=None) -> int:
     as_json = bool(args.json)
     action = args.action
     try:
+        legacy = os.getenv("AMEM_LEGACY_EXAM") == "1"
+        if not legacy and (
+            action == "promote"
+            or (action == "batch" and (args.auto_promote or args.due_only))
+            or (action == "recheck" and (args.interval_seconds is not None or args.disable_schedule))
+        ):
+            result = {
+                "ok": False, "action": action, "outcome": "legacy_disabled",
+                "reason": "此操作仅供显式旧库迁移维护；日常认证不晋级或安排定期复考",
+                "promoted": False, "formal_written": False,
+            }
+            if as_json:
+                _json_print(result)
+            else:
+                print(f"amem exam: {result['reason']}", file=sys.stderr)
+            return 1
         repo = resolve_memory_repo(args.memory_repo)
         if action == "list":
             if type(args.limit) is not int or not 0 <= args.limit <= 500:
@@ -217,6 +230,13 @@ def main(argv=None, *, completion=None) -> int:
                 "action": "promote",
             }
             result["ok"] = bool(result["promoted"])
+        elif action == "recheck" and not legacy:
+            # Direct, current-evidence adjudication; never replays a blind exam.
+            result = {
+                **run_exam(repo, args.candidate_id, project=args.project),
+                "action": "recheck",
+            }
+            result["ok"] = bool(result["passed"])
         elif action == "recheck":
             result = {
                 **recheck_candidate(

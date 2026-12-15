@@ -429,6 +429,13 @@ class _ElasticClient:
                     pass
         return documents
 
+    def upsert(self, documents: Iterable[dict[str, Any]]) -> None:
+        if len(self._alias_indices()) != 1:
+            raise ElasticError("ES alias is not provisioned; run index sync first")
+        prepared = _prepare_documents(documents)
+        self._bulk(self.alias, [("index", item) for item in prepared])
+        self._refresh(self.alias)
+
     def sync(self, documents: Iterable[dict[str, Any]]) -> dict[str, Any]:
         """Reconcile desired documents, including removals; retry safely later."""
 
@@ -597,6 +604,11 @@ def sync(documents: Iterable[dict[str, Any]], *, alias: str = _ALIAS) -> dict[st
     """Incrementally apply updates and stale-id deletions to the enabled backend."""
 
     return _client(alias=alias).sync(documents)
+
+
+def upsert(documents: Iterable[dict[str, Any]], *, alias: str = _ALIAS) -> None:
+    """Append verified fragments to a provisioned alias without scanning/rebuilding."""
+    _client(alias=alias).upsert(documents)
 
 
 def search(query: str, *, project: str = "", tags: Iterable[str] = (), limit: int = 15,

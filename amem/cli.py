@@ -132,36 +132,19 @@ Agent 日常写入请优先使用：amem submit --file - （kind=learn，带 evi
 用法：
   amem history sync [--sources antigravity,codex,claude,cursor,dsh,openclaw,tb] [--since YYYY-MM-DD] [--memory-repo DIR] [--json]
 """,
-    "feishu": """amem feishu - 基于 lark-cli 用户身份的飞书群增量同步（自动发现新群、按群维护游标）
-
-用法：
-  amem feishu chats [--exclude-muted] [--json]
-  amem feishu sync [--since YYYY-MM-DD|7d|90d|24h] [--chat 群名或ID ...] [--exclude-muted]
-                   [--links-only] [--max-chats N] [--dry-run] [--memory-repo DIR] [--json]
-
-说明：
-  - 游标文件：~/Library/Application Support/amem/feishu-sync-state.json
-  - 过滤配置：~/Library/Application Support/amem/feishu-chats.json（ignore_chat_ids / chat_projects 等）
-  - 落盘位置：原始去噪线索 -> inbox/feishu/YYYY-MM-DD.md；文档/PR 链接 -> docs/INDEX.md；群动态 -> daily/YYYY-MM-DD.md
-
-示例：
-  amem feishu chats
-  amem feishu sync --since 7d --dry-run
-  amem feishu sync --chat 大疆交付群 --since 90d --links-only
-""",
     "ingest": """amem ingest - 导入本地文档（脱敏落 sessions/inputs/）并加入 distill 待提炼队列
 
 用法：
   amem ingest FILE_PATH [--project 项目] [--memory-repo DIR] [--json]
 """,
-    "distill": """amem distill - 将待提炼资料变成待考试候选；模型产物不直接写正式索引
+    "distill": """amem distill - 提炼有原文依据的可检索知识
 
 用法：
   amem distill list [--pending] [--project 项目] [--date YYYY-MM-DD] [--limit 20] [--offset 0] [--json]
   amem distill SOURCE_ID [--memory-repo DIR] [--json]
   amem distill [--limit N] [--project 项目] [--status] [--memory-repo DIR] [--json]
 """,
-    "index": """amem index - 显式回填、同步并查看本地正式证据检索索引
+    "index": """amem index - 显式回填、同步并查看本地证据检索索引
 
 用法：
   amem index rebuild [--memory-repo DIR] [--json]
@@ -172,27 +155,20 @@ Agent 日常写入请优先使用：amem submit --file - （kind=learn，带 evi
 仅默认记忆库在未设置 AMEM_ES_URL 时读取私有本机 ES 配置；其它记忆库默认关闭。
 检索返回经 SQLite 片段哈希、来源状态、项目和标签核对的索引引文。
 """,
-    "exam": """amem exam - 候选知识独立考试、显式晋级与复考
+    "exam": """amem exam - 可演变知识的证据排异与认证
 
 用法：
-  amem exam list [--project 项目] [--status 状态] [--include-promoted] [--limit N] [--offset N]
-                 [--memory-repo DIR] [--json]
+  amem exam list [--project 项目] [--limit N] [--memory-repo DIR] [--json]
   amem exam run ID [--project 项目] [--memory-repo DIR] [--json]
   amem exam show ID [--memory-repo DIR] [--json]
-  amem exam promote ID [--project 项目] [--operator 名称] [--memory-repo DIR] [--json]
-  amem exam recheck ID [--project 项目] [--every SECONDS | --no-schedule]
-                       [--memory-repo DIR] [--json]
-  amem exam batch [--project 项目] [--limit 1-30] [--auto-promote]
-                  [--memory-repo DIR] [--json]
-  amem exam batch --due-only [--project 项目] [--limit 1-30] [--memory-repo DIR] [--json]
+  amem exam recheck ID [--project 项目] [--memory-repo DIR] [--json]
+  amem exam batch [--project 项目] [--limit 1-30] [--memory-repo DIR] [--json]
 
 说明：
-  - run / batch 默认只考试并追加回执，绝不自动晋级；promote 仍在事务内复验最新有效通过回执。
-  - batch --auto-promote 只处理本轮新通过且仍有效的候选；冲突、原文变化和安全校验失败均拒绝。
-  - recheck 重新读取原文并独立三阶段复考；明确失败或原文变更仅撤回绑定事实，暂时模型失败标待复核。
-  - recheck --every 逐项开启按期复考；batch --due-only 只做到期计划，不自动扫旧历史、不自动晋级。
-  - 定时维护还需 AMEM_CANDIDATE_RECHECK=1 才执行到期复考，AMEM_CANDIDATE_RECHECK_LIMIT 限量，默认关闭。
-  - 考试失败、晋级拒绝、复考待复核或批量存在失败时退出码为 1；参数错误为 2。
+  - 无法用可信转变解释的多来源分歧才需要认证；直接核对当前证据，不调用模型。
+  - 认证只影响相关结果的排序，不晋级、不搬库，也不改写历史回执。
+  - promote、--auto-promote、--due-only 和按期复考只保留为旧版迁移工具，
+    必须显式设置 AMEM_LEGACY_EXAM=1，不应部署到普通 Agent 或定时任务。
 """,
     "ask": """amem ask - 默认由模型理解提问并给出带引用的回答；--no-llm 只看本地证据。
 
@@ -914,78 +890,6 @@ def _cmd_hook(argv: list[str]) -> int:
     return 0
 
 
-def _cmd_feishu(argv: list[str]) -> int:
-    from amem.feishu import list_joined_chats, sync_feishu_chats
-
-    usage = (
-        "usage: amem feishu chats [--exclude-muted] [--json] | "
-        "amem feishu sync [--since 7d|YYYY-MM-DD] [--chat ID_OR_NAME ...] [--exclude-muted] [--links-only] [--dry-run] [--json]"
-    )
-    if not argv or argv[0] in {"-h", "--help"}:
-        print(usage, file=sys.stderr)
-        return 2 if not argv else 0
-    action, rest = argv[0], argv[1:]
-    if action == "chats":
-        p = argparse.ArgumentParser(prog="amem feishu chats")
-        p.add_argument("--exclude-muted", action="store_true")
-        p.add_argument("--json", action="store_true")
-        a = p.parse_args(rest)
-        chats = list_joined_chats(exclude_muted=a.exclude_muted)
-        if a.json:
-            print(json.dumps({"count": len(chats), "chats": chats}, ensure_ascii=False))
-        else:
-            print(f"已加入飞书群共 {len(chats)} 个（按最近活跃排序）：")
-            for idx, c in enumerate(chats, 1):
-                print(f"  {idx:2d}. {c.get('name') or c.get('chat_id')}  ({c.get('chat_id')})")
-        return 0
-    if action == "sync":
-        p = argparse.ArgumentParser(prog="amem feishu sync")
-        p.add_argument("--since", help="首次或强制回溯起点：YYYY-MM-DD / 7d / 90d / 24h（首次默认 7d）")
-        p.add_argument("--chat", dest="chats", action="append", default=[], help="仅同步匹配的群 ID 或群名子串（可重复）")
-        p.add_argument("--exclude-muted", action="store_true", default=None)
-        p.add_argument("--links-only", action="store_true", help="仅抽取飞书文档/表格/PR 链接进 docs/INDEX.md，不写 inbox/daily")
-        p.add_argument("--max-chats", type=int, default=0)
-        p.add_argument("--page-limit", type=int, default=5)
-        p.add_argument("--dry-run", action="store_true")
-        p.add_argument("--memory-repo")
-        p.add_argument("--json", action="store_true")
-        a = p.parse_args(rest)
-        res = sync_feishu_chats(
-            since=a.since,
-            chat_filters=a.chats or None,
-            exclude_muted=a.exclude_muted,
-            links_only=a.links_only,
-            max_chats=max(0, a.max_chats),
-            page_limit=max(1, a.page_limit),
-            dry_run=a.dry_run,
-            memory_repo=a.memory_repo,
-        )
-        if a.json:
-            print(json.dumps(res, ensure_ascii=False))
-        else:
-            mode = "[DRY-RUN] " if res["dry_run"] else ""
-            print(
-                f"{mode}飞书群同步：已加入 {res['total_joined_chats']} 群 / 扫描 {res['chats_scanned']} 群 / "
-                f"消息 {res['messages_scanned']} 条 / 高信号 {res['signals_matched']} 条 / 新文档链接 {res['docs_added_count']} 个"
-            )
-            if res["active_chats"]:
-                print("  命中高信号的群：")
-                for c in res["active_chats"]:
-                    print(
-                        f"    - {c['name']} ({c['chat_id']}): 信号 {c['signals']} "
-                        f"[文档 {c['doc_links']} / @我 {c['mentions']} / 我发言 {c['from_me']}]"
-                    )
-            if res["docs_added"]:
-                print("  新发现文档/PR 链接：")
-                for d in res["docs_added"][:15]:
-                    print(f"    - [{d['kind']}] {d['title']} -> {d['location']}")
-            if res["errors"]:
-                print(f"  拉取失败 {len(res['errors'])} 个群（如权限/解散）")
-        return 0
-    print(usage, file=sys.stderr)
-    return 2
-
-
 # ---------------------------------------------------------------------------
 # 命令表：CLI 的单一事实来源。
 # 帮助分组、一行摘要与运行时分发全部从这里派生，新增命令只加一行声明，
@@ -1067,20 +971,20 @@ _COMMAND_GROUPS: tuple[tuple[str, tuple[Command, ...]], ...] = (
                 "submit",
                 "提交带证据引用的结构化记录（daily/doc/learn/remember）",
                 _cmd_submit,
-                note="日报和资产事实直写；推算、learn、remember 先入预备库",
+                note="日报和资产事实直写；推断性记录保留来源与核验状态",
             ),
             Command("history", "sync 归档各 Agent 对话、Git 统计与 TB 流水线产物", _cmd_history),
-            Command("feishu", "chats 查看群；sync 增量同步文档、PR、需求与决策", _cmd_feishu),
         ),
     ),
     (
         "二、队列、提炼与复核",
         (
             Command("status", "只读查看归档、待提炼和整理状态", _cmd_status),
-            Command("distill", "处理待提炼队列，只产出待考试候选", _run_knowledge("distill")),
-            Command("index", "rebuild/sync/status 维护本地正式证据及可选 ES 索引", _cmd_index),
+            Command("distill", "提炼可追溯证据，不要求先认证", _run_knowledge("distill")),
+            Command("index", "rebuild/sync/status 维护本地证据及可选 ES 索引", _cmd_index),
             Command("evolution", "检查来源分歧、登记转变节点及人工确认", _run_evolution),
-            Command("exam", "list/run/show/promote/recheck/batch 管理候选考试与受控晋级", _run_exam),
+            Command("certify", "list/run/show/recheck/batch 核对证据，认证只加分", _run_exam),
+            Command("exam", "证据认证的兼容命令", _run_exam),
             Command("conflicts", "list / show 编号 / resolve 编号 old|new|both 查看或裁决知识冲突", _run_conflicts),
         ),
     ),
@@ -1089,8 +993,8 @@ _COMMAND_GROUPS: tuple[tuple[str, tuple[Command, ...]], ...] = (
         (
             Command("daily", "log 写入或更新进展；show 查看日报", _cmd_daily),
             Command("docs", "add/search/list/sync 管理横向文档和索引", _cmd_docs),
-            Command("remember", "提交项目知识候选，等待考试", _cmd_remember),
-            Command("learn", "提交认知纠偏候选，等待考试", _cmd_learn),
+            Command("remember", "记录带证据的项目知识", _cmd_remember),
+            Command("learn", "记录带证据的认知纠偏", _cmd_learn),
             Command("promote", "把历史或任务摘要送入预备库", _cmd_promote),
         ),
     ),
@@ -1106,7 +1010,7 @@ _COMMAND_GROUPS: tuple[tuple[str, tuple[Command, ...]], ...] = (
     (
         "五、写入锁与 Agent 集成",
         (
-            Command("setup", "交互配置本机模型；不联网测试", _run_setup),
+            Command("setup", "[llm|es] 交互配置模型或本机 ES；不联网测试", _run_setup),
             Command("lock", "status / check 检查写入锁；其他子命令供维护", _run_lock),
             Command("mcp", "启动供 Agent 挂载的 stdio MCP Server", _run_mcp),
             Command("hook", "处理 Agent 结束钩子", _cmd_hook),
@@ -1129,7 +1033,7 @@ def _render_usage(groups: tuple[tuple[str, tuple[Command, ...]], ...] = _COMMAND
     for title, commands in groups:
         lines.append(f"【{title}】")
         for command in commands:
-            if command.name == "history":
+            if command.name in {"history", "exam", "promote"}:
                 continue  # Preserve scheduled archival compatibility.
             label = f"amem {command.label or command.name}"
             lines.append(f"  {label:22}{command.usage}")
@@ -1138,11 +1042,11 @@ def _render_usage(groups: tuple[tuple[str, tuple[Command, ...]], ...] = _COMMAND
         lines.append("")
     lines.extend(
         [
-            "  amem help [子命令]     查看中文总览或指定子命令的详细用法与示例（如：amem help feishu）",
+            "  amem help [子命令]     查看中文总览或指定子命令的详细用法与示例（如：amem help ingest）",
             "  amem version           显示当前版本号",
             "",
             "提示：所有写入均自动脱敏；常用参数均支持 --memory-repo DIR 与 --json。",
-            "锁只保护受管文件的写入与提交；通过写入校验不等于知识已过考。",
+            "锁只保护受管文件的写入与提交；通过写入校验不等于知识已认证。",
         ]
     )
     return "\n".join(lines) + "\n"

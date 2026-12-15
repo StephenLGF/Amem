@@ -87,11 +87,76 @@ def _document_identity(document: dict[str, Any]) -> tuple[str, str, str] | None:
     return str(ident), path, fingerprint
 
 
+def _candidate_documents(db, repo, *, document_ids=None, project="", paths=()):
+    """Verified excerpts awaiting certification are ordinary searchable evidence."""
+    if not _module("evidence")._has_table(db, "prepared_candidate"):
+        return
+    evidence = _module("evidence")
+    clauses = ["c.origin='distill'", "c.status IN ('awaiting_exam','promoted')",
+               "s.state IN ('awaiting_exam','extracted')"]
+    args = []
+    if project:
+        clauses.append("c.project=?")
+        args.append(project)
+    if document_ids is not None:
+        if not document_ids:
+            return
+        clauses.append("c.id IN (" + ",".join("?" for _ in document_ids) + ")")
+        args.extend(document_ids)
+    if paths:
+        clauses.append("c.source_path IN (" + ",".join("?" for _ in paths) + ")")
+        args.extend(paths)
+    if evidence._has_table(db, "fact"):
+        clauses.append("""NOT EXISTS (SELECT 1 FROM fact f WHERE f.path=c.source_path
+                           AND f.evidence=c.evidence AND s.state='extracted')""")
+    isolation = evidence._isolation_context(db, repo)
+    files = {}
+    seen = set()
+    for identifier, path, fp, group, summary, keywords, quote in db.execute(
+        """SELECT c.id,c.source_path,c.fingerprint,c.project,c.summary,c.keywords,c.evidence
+           FROM prepared_candidate c JOIN source s ON s.path=c.source_path
+             AND s.fingerprint=c.fingerprint AND s.project=c.project WHERE """ +
+        " AND ".join(clauses) + " ORDER BY c.id", args
+    ):
+        if not isinstance(summary, str) or not 0 < len(summary) <= 600 or not isinstance(quote, str) or not 0 < len(quote) <= 900:
+            continue
+        if evidence._isolated(repo, path, fp, isolation):
+            continue
+        key = path, fp
+        if key not in files:
+            files[key] = evidence._read_source(repo, path, fp)
+        source = files[key]
+        located = evidence._locate(source[1], quote) if source else None
+        if located is None or located[0] != quote or len(quote.strip()) >= len(source[1].strip()):
+            continue
+        identity = (path, fp, group, quote)
+        if identity in seen:
+            continue
+        seen.add(identity)
+        yield {"id": identifier, "path": path, "project": group, "summary": summary,
+               "tags": evidence._legacy_keywords(keywords) or [], "quote": quote, "dimension": "distill",
+               "version": fp, "fingerprint": fp, "start": located[1], "end": located[2],
+               "knowledge_id": identifier}
+
+
+def _unified_documents(db, repo, *, document_ids=None, project=""):
+    evidence = _module("evidence")
+    # Preserve published document identities; do not add the same excerpt twice.
+    current = list(evidence.documents(db, repo, document_ids=document_ids, project=project))
+    occupied = {(x["project"], x["path"], x["fingerprint"], x["quote"]) for x in current}
+    yield from current
+    for item in _candidate_documents(db, repo, document_ids=document_ids, project=project):
+        key = (item["project"], item["path"], item["fingerprint"], item["quote"])
+        if key not in occupied:
+            occupied.add(key)
+            yield item
+
+
 def _valid_documents(db: sqlite3.Connection, repo: Path, project: str = "", *,
                      document_ids: Iterable[str] | None = None) -> list[dict[str, Any]]:
     """Materialize contract fields. Evidence verifies each distinct source once."""
     documents: list[dict[str, Any]] = []
-    for raw in _module("evidence").documents(db, repo, document_ids=document_ids, project=project):
+    for raw in _unified_documents(db, repo, document_ids=document_ids, project=project):
         item = _as_dict(raw)
         if item is None:
             continue
@@ -166,7 +231,7 @@ def _seal_fragments(db: sqlite3.Connection, documents: list[dict[str, Any]]) -> 
                    ((str(item["id"]), _fragment_sha(item)) for item in documents))
 
 
-def _sealed_fragments(db: sqlite3.Connection, identifiers: tuple[str, ...]) -> dict:
+def _sealed_fragments(db: sqlite3.Connection, repo: Path, identifiers: tuple[str, ...]) -> dict:
     if not identifiers or len(identifiers) > 3 * _MAX_CANDIDATE_IDS:
         return {}
     placeholders = ",".join("?" for _ in identifiers)
@@ -191,7 +256,17 @@ def _sealed_fragments(db: sqlite3.Connection, identifiers: tuple[str, ...]) -> d
               AND NOT EXISTS (SELECT 1 FROM evaluation_skip x
                 WHERE x.path=s.path AND x.fingerprint=s.fingerprint)
               {isolation}"""
-    return {row[0]: tuple(row[1:]) for row in db.execute(sql, identifiers)}
+    sealed = {row[0]: tuple(row[1:]) for row in db.execute(sql, identifiers)}
+    pending = tuple(i for i in identifiers if i not in sealed)
+    if pending:
+        manifest = dict(db.execute("SELECT document_id,fragment_sha FROM es_fragment_manifest WHERE document_id IN (" +
+                                   ",".join("?" for _ in pending) + ")", pending))
+        for item in _candidate_documents(db, repo, document_ids=tuple(manifest)):
+            day = db.execute("SELECT source_day FROM source WHERE path=?", (item["path"],)).fetchone()[0]
+            item["source_day"] = day
+            if _fragment_sha(item) == manifest[item["id"]]:
+                sealed[item["id"]] = (manifest[item["id"]], item["path"], item["fingerprint"], item["project"], day)
+    return sealed
 
 
 def search_indexed(repo: Path | str, query: str, *, project: str = "",
@@ -221,7 +296,8 @@ def search_indexed(repo: Path | str, query: str, *, project: str = "",
                     and isinstance(item.get("summary"), str) and len(item["summary"]) <= 600):
                 candidates.append((identity, item))
         with knowledge._read_index(repo) as db:
-            sealed = _sealed_fragments(db, tuple(dict.fromkeys(identity[0] for identity, _ in candidates)))
+            sealed = _sealed_fragments(db, repo, tuple(dict.fromkeys(identity[0] for identity, _ in candidates)))
+            certified = _exam_certified_docs(db, tuple(sealed))
         rules = knowledge._evaluation_rules(repo) if knowledge._evaluation_isolation_enabled() else {}
         result = []
         seen = set()
@@ -241,7 +317,7 @@ def search_indexed(repo: Path | str, query: str, *, project: str = "",
             score = _formal_quote_score(item["quote"], exact, concepts, identifiers)
             if score:
                 seen.add(identifier)
-                result.append(_row(item, repo, score=score, backend="elasticsearch"))
+                result.append(_row(item, repo, score=score, backend="elasticsearch") | {"certified": identifier in certified})
                 if len(result) >= limit:
                     break
         return result
@@ -287,7 +363,11 @@ def _exam_certified_docs(db: sqlite3.Connection, identifiers: tuple[str, ...]) -
                              AND c.project=v.project AND c.summary=f.summary
                              AND c.evidence=f.evidence
                           WHERE d.document_id IN ({marks})""", identifiers)
-    return {r["document_id"] for r in rows if bonus(db,r["project"],r["candidate_id"])}
+    certified = {r["document_id"] for r in rows if bonus(db,r["project"],r["candidate_id"])}
+    for identifier, project in db.execute(f"SELECT id,project FROM prepared_candidate WHERE id IN ({marks})", identifiers):
+        if bonus(db, project, identifier):
+            certified.add(identifier)
+    return certified
 
 
 def search_ranked_index(repo: Path | str, query: str, *, project: str = "",
@@ -321,7 +401,7 @@ def search_ranked_index(repo: Path | str, query: str, *, project: str = "",
         keys = tuple(dict.fromkeys(identity[0] for identity, _ in candidates))
         with knowledge._read_index(repo) as db:
             db.execute("BEGIN")
-            sealed = _sealed_fragments(db, keys)
+            sealed = _sealed_fragments(db, repo, keys)
             certified = _exam_certified_docs(db, tuple(sealed))
         rules = knowledge._evaluation_rules(repo) if knowledge._evaluation_isolation_enabled() else {}
         best = {}
@@ -432,7 +512,7 @@ def _prepare_documents(repo: Path, *, seal: bool = False) -> tuple[dict[str, Any
         evidence = _module("evidence")
         evidence.ensure(db)
         synced = evidence.sync(db, repo)
-        documents = list(evidence.documents(db, repo))
+        documents = list(_unified_documents(db, repo))
         if seal:
             dates = {row[0]: row[1] for row in db.execute("SELECT path,source_day FROM source")}
             for item in documents:
@@ -441,6 +521,31 @@ def _prepare_documents(repo: Path, *, seal: bool = False) -> tuple[dict[str, Any
             # partially updated index can only serve fragments still sealed here.
             _seal_fragments(db, documents)
     return synced if isinstance(synced, dict) else {"result": synced}, documents
+
+
+def sync_paths(repo: Path, paths: Iterable[str]) -> int:
+    """Best-effort bounded upsert for this distill; explicit sync remains a retry path."""
+    paths = tuple(dict.fromkeys(paths))
+    elastic = _elastic_for_repo(repo)
+    if not paths or not elastic.enabled():
+        return 0
+    count = 0
+    for i in range(0, len(paths), 20):
+        with knowledge._index(repo) as db:
+            _module("evidence").ensure(db)
+            documents = list(_candidate_documents(db, repo, paths=paths[i:i+20]))
+            if not documents:
+                continue
+            db.execute("""CREATE TABLE IF NOT EXISTS es_fragment_manifest (
+                        document_id TEXT PRIMARY KEY, fragment_sha TEXT NOT NULL)""")
+            for item in documents:
+                item["source_day"] = db.execute("SELECT source_day FROM source WHERE path=?",
+                                                (item["path"],)).fetchone()[0]
+            db.executemany("INSERT OR REPLACE INTO es_fragment_manifest VALUES (?,?)",
+                           ((item["id"], _fragment_sha(item)) for item in documents))
+        elastic.upsert(documents, alias=_vault_alias(repo))
+        count += len(documents)
+    return count
 
 
 def rebuild(repo: Path | str) -> dict[str, Any]:
