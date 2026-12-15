@@ -968,6 +968,57 @@ def run_exam(
         if snapshot is None:
             raise CandidateExamError("候选不存在")
         initial_source = _source_row(db, snapshot.get("source_path"))
+        # Candidates recorded by the new distiller use the disagreement
+        # resolver instead of producing a legacy promotion-eligible receipt.
+        from amem.evolution import accepted_anchors, confirm, examine, explicit_value_support
+        tracked = _table_exists(db, "evolving_claim") and db.execute(
+            "SELECT 1 FROM evolving_claim WHERE candidate=?",
+            (candidate_id,),
+        ).fetchone()
+        use_evolution = tracked or (completion is None and os.getenv("AMEM_LEGACY_EXAM") != "1")
+        anchor = anchor_source = None
+        if use_evolution:
+            if project and snapshot.get("project") != project:
+                raise CandidateExamError("候选项目与指定项目不一致")
+            group = snapshot["project"]
+            entry = examine(db, group, candidate_id)
+            if entry["state"] == "needs_exam":
+                accepted = accepted_anchors(db, group, entry)
+                if accepted:
+                    anchor = _candidate(db, accepted[0])
+                    anchor_source = _source_row(db, anchor["source_path"])
+    if use_evolution:
+        result = {"candidate_id":candidate_id,"status":entry["state"],"outcome":entry["state"],
+                  "reason":"分歧检查不会产生晋级回执","passed":False,"evolution":entry,
+                  "receipt_id":None,"formal_written":False}
+        if entry["state"] != "needs_exam":
+            return result
+        inspection = _inspect_candidate(root, anchor, anchor_source) if anchor else {"ok":False}
+        if not inspection["ok"]:
+            return {**result,"status":"pending_evidence","outcome":"pending_evidence",
+                    "reason":"缺少可复核且范围一致的代码或正式文档依据"}
+        # No generative model is invoked for adjudication. Only an exact,
+        # current, scoped assertion that differentiates the disputed values counts.
+        with _index(root) as db:
+            db.execute("BEGIN IMMEDIATE")
+            fresh = _candidate(db, anchor["id"])
+            fresh_source = _source_row(db, anchor["source_path"])
+            if not fresh or _content_hash(fresh) != _content_hash(anchor) or not _same_source(fresh_source,anchor_source):
+                return {**result,"status":"pending_evidence","outcome":"pending_evidence","reason":"依据版本已变化"}
+            if not _inspect_candidate(root, fresh, fresh_source)["ok"]:
+                return {**result,"status":"pending_evidence","outcome":"pending_evidence","reason":"依据原文已变化"}
+            latest = examine(db, group, candidate_id)
+            if latest.get("case_id")!=entry["case_id"] or anchor["id"] not in accepted_anchors(db,group,latest):
+                return {**result,"status":"pending_review","outcome":"pending_review","reason":"分歧已变化"}
+            if not explicit_value_support(db, anchor["id"], latest, fresh["evidence"]):
+                return {**result,"status":"pending_review","outcome":"pending_review",
+                        "reason":"可信引文未明确区分这两种说法"}
+            anchor_case = examine(db, group, anchor["id"])
+            certification = confirm(db, group, anchor["id"], anchor_case["case_id"],
+                                    "可信原文判定："+fresh["fingerprint"])
+        return {**result,**certification,"status":"confirmed","outcome":"confirmed",
+                "reason":"可信原文判定（不晋级）","passed":True}
+
     if project and snapshot.get("project") != project:
         raise CandidateExamError("候选项目与指定项目不一致")
     initial_inspection = _inspect_candidate(root, snapshot, initial_source)

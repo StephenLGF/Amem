@@ -273,29 +273,21 @@ def _matches_field(document, tier, exact, concepts, identifiers) -> bool:
 def _exam_certified_docs(db: sqlite3.Connection, identifiers: tuple[str, ...]) -> set[str]:
     """Only a valid version-bound receipt can provide a boost. No Markdown reads."""
     if not identifiers or not db.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='candidate_publication'",
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='evolution_review'",
     ).fetchone():
         return set()
-    from amem.candidate_exam import valid_receipt
-    from amem.candidate_publish import _fact_hash
-
+    from amem.evolution import bonus
     marks = ",".join("?" for _ in identifiers)
-    rows = db.execute(f"""SELECT d.document_id,p.candidate_id,p.content_sha256,p.fact_sha256,
-                                  f.path,f.summary,f.keywords,f.evidence
+    rows = db.execute(f"""SELECT d.document_id,c.id AS candidate_id,c.project
                           FROM knowledge_evidence d JOIN evidence e ON e.id=d.evidence_id
                           JOIN knowledge_version v ON v.id=d.version_id
                           JOIN legacy_fact_state l ON l.version_id=d.version_id AND l.state='active'
                           JOIN fact f ON f.id=l.fact_id
-                          JOIN candidate_publication p ON p.fact_id=f.id AND p.state='published'
-                             AND p.source_path=e.path AND p.source_fingerprint=e.fingerprint AND p.project=v.project
+                          JOIN prepared_candidate c ON c.source_path=e.path AND c.fingerprint=e.fingerprint
+                             AND c.project=v.project AND c.summary=f.summary
+                             AND c.evidence=f.evidence
                           WHERE d.document_id IN ({marks})""", identifiers)
-    result = set()
-    for row in rows:
-        receipt = valid_receipt(db, row["candidate_id"])
-        if (receipt and receipt["content_sha256"] == row["content_sha256"]
-                and _fact_hash(dict(row)) == row["fact_sha256"]):
-            result.add(row["document_id"])
-    return result
+    return {r["document_id"] for r in rows if bonus(db,r["project"],r["candidate_id"])}
 
 
 def search_ranked_index(repo: Path | str, query: str, *, project: str = "",

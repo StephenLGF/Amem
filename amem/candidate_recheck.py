@@ -137,6 +137,9 @@ def _recheck_once(repo: Path, candidate_id: str, *, project: str = "", completio
     # This fresh call, never an earlier receipt or a caller-provided verdict, is
     # the sole source of the new pass/fail outcome.
     exam = run_exam(root, candidate_id, project=project, completion=completion)
+    if "evolution" in exam:
+        return {**exam, "ok": False, "recheck_outcome": "pending_review",
+                "publication_after": before, "isolated": False}
     temporary = not exam["passed"] and _temporary_model_failure(exam)
     isolation_required = not exam["passed"] and not temporary
     revocation = None
@@ -347,8 +350,10 @@ def run_exam_batch(repo: Path, *, limit: int = DEFAULT_BATCH_LIMIT, project: str
         try:
             exam = run_exam(root, candidate["id"], project=project, completion=completion)
             entry = _compact_exam(exam)
+            if "evolution" in exam:
+                entry["evolution"] = exam["evolution"]
             promotion = None
-            if auto_promote and exam["passed"]:
+            if auto_promote and exam["passed"] and "evolution" not in exam:
                 if _current_round_receipt(root, exam):
                     promotion = promote_candidate(
                         root, candidate["id"], project=project, operator=operator,

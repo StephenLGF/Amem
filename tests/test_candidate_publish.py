@@ -124,7 +124,7 @@ class CandidatePublishTest(unittest.TestCase):
         self.assertTrue(second["promoted"], second)
         return first, second
 
-    def test_search_certifies_only_latest_pass_without_reading_markdown(self):
+    def test_search_legacy_pass_does_not_certify_without_new_adjudication(self):
         from amem import index_service, knowledge
 
         self._pass_exam()
@@ -137,8 +137,8 @@ class CandidatePublishTest(unittest.TestCase):
               patch("amem.elastic.search_ranked", return_value=[hit]),
               patch("amem.candidate_exam._read_regular_source", side_effect=AssertionError("query opened original"))):
             result = index_service.search_ranked_index(self.repo, "蓝莓", project="demo")
-            self.assertTrue(result[0]["certified"])
-            self.assertAlmostEqual(result[0]["score"], 2.05)
+            self.assertFalse(result[0]["certified"])
+            self.assertAlmostEqual(result[0]["score"], 2.0)
             self.assertEqual(result[0]["es_score"], 2.0)
         self._pass_exam(passed=False)
         with knowledge._read_index(self.repo) as db:

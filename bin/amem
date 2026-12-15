@@ -11,4 +11,10 @@ while [ -L "$SOURCE" ]; do
 done
 ROOT="$(cd "$(dirname "$SOURCE")/.." && pwd)"
 export PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}"
-exec "${PYTHON:-python3}" -m amem "$@"
+MODULE=amem
+if [ "${1:-}" = "hot" ]; then
+  shift
+  MODULE=amem.hot_context
+fi
+# Always load this launcher’s checkout, even from inside another AMem checkout.
+exec "${PYTHON:-python3}" -c 'import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); runpy.run_module(sys.argv.pop(1), run_name="__main__", alter_sys=True)' "$ROOT" "$MODULE" "$@"

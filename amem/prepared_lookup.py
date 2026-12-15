@@ -44,13 +44,14 @@ def find_prepared(repo: Path, query: str, project: str, limit: int) -> list[dict
                 stored = json.loads(raw)
                 if isinstance(stored, dict) and stored.get("schema") == 1 and isinstance(stored.get("items"), list):
                     payload = stored
-        items = list(payload.get("items", []))
+        items = [{key:value for key,value in item.items() if key!="candidate_id"}
+                 for item in payload.get("items", []) if isinstance(item, dict)]
         with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
             if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='prepared_candidate'").fetchone():
                 db.row_factory = sqlite3.Row
                 items.extend(dict(row) for row in db.execute(
                     """SELECT c.source_path AS source,c.fingerprint,c.project,c.summary AS text,c.evidence AS quote,
-                              c.keywords,c.status
+                              c.keywords,c.status,c.id AS candidate_id
                        FROM prepared_candidate AS c JOIN source AS s
                          ON s.path=c.source_path AND s.fingerprint=c.fingerprint AND s.project=c.project
                        WHERE c.origin='distill' AND c.status=? AND s.state=?
@@ -77,14 +78,17 @@ def find_prepared(repo: Path, query: str, project: str, limit: int) -> list[dict
             haystack = " ".join((group, text, keywords, quote))
             score = 1.0 if len(literal) >= 4 and literal in haystack.casefold() else _lexical_match_score(haystack, terms)
             if score:
-                shortlist.append((score, source, digest, group, text, quote))
+                shortlist.append((score, source, digest, group, text, quote, item.get("candidate_id") or ""))
         results = []
         seen = set()
         with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True, timeout=1)) as conn:
             audit_exists = bool(batch and conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='manual_batch_disposition'"
             ).fetchone())
-            for _, source, digest, group, text, quote in sorted(shortlist, reverse=True)[:60]:
+            from amem.evolution import bonus
+            ranked = [(score, bonus(conn, group, candidate) if candidate else 0, source, digest, group, text, quote)
+                      for score, source, digest, group, text, quote, candidate in sorted(shortlist, reverse=True)[:60]]
+            for _, cert, source, digest, group, text, quote in sorted(ranked, reverse=True):
                 if (source, text) in seen:
                     continue
                 row = conn.execute(
@@ -112,7 +116,8 @@ def find_prepared(repo: Path, query: str, project: str, limit: int) -> list[dict
                 results.append({
                     "source": source, "project": group, "text": text,
                     "quote": quote, "status": STATUS, "knowledge_tier": "prepared",
-                    "verified": False, "label": LABEL,
+                    "verified": False, "label": "已人工认证 · 预备库参考" if cert else LABEL,
+                    "certification_bonus": cert,
                 })
                 if len(results) >= min(limit, 8):
                     break

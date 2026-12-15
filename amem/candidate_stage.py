@@ -165,6 +165,8 @@ def stage_extracted(db: sqlite3.Connection, row, fact: dict) -> bool:
         (candidate_id, "distill", identity, p, fp, project, summary, keywords, evidence,
          AWAITING_EXAM, datetime.now().astimezone().isoformat(timespec="seconds")),
     )
+    from amem.evolution import stage
+    stage(db, candidate_id, row, fact)
     return db.execute("SELECT 1 FROM prepared_candidate WHERE id=? AND status=?",
                       (candidate_id, AWAITING_EXAM)).fetchone() is not None
 

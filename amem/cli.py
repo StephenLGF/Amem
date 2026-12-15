@@ -1034,6 +1034,11 @@ def _run_conflicts(argv: list[str]) -> int:
     return conflicts_cli(argv)
 
 
+def _run_evolution(argv: list[str]) -> int:
+    from amem.evolution import cli
+    return cli(argv)
+
+
 def _run_exam(argv: list[str]) -> int:
     from amem.exam_cli import main as exam_main
 
@@ -1074,6 +1079,7 @@ _COMMAND_GROUPS: tuple[tuple[str, tuple[Command, ...]], ...] = (
             Command("status", "只读查看归档、待提炼和整理状态", _cmd_status),
             Command("distill", "处理待提炼队列，只产出待考试候选", _run_knowledge("distill")),
             Command("index", "rebuild/sync/status 维护本地正式证据及可选 ES 索引", _cmd_index),
+            Command("evolution", "检查来源分歧、登记转变节点及人工确认", _run_evolution),
             Command("exam", "list/run/show/promote/recheck/batch 管理候选考试与受控晋级", _run_exam),
             Command("conflicts", "list / show 编号 / resolve 编号 old|new|both 查看或裁决知识冲突", _run_conflicts),
         ),

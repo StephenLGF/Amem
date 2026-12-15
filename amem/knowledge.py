@@ -1188,7 +1188,9 @@ def _extract_chunk(chunk: str, completion) -> tuple[list[dict], list[dict]]:
         '把资料提炼成可复用事实。返回 {"facts":[{"summary":"独立成立的结论",'
         '"keywords":["功能名","对象","同义词"],"evidence":"从资料逐字复制的支持原句"}]}。'
         '区分计划、完成、合并、部署请求和部署结果。evidence 优先摘录能支撑结论的连续短句或短语，'
-        '保留原字、符号和空格，不拼接不相邻的片段。缺少可引用结论时返回空数组。',
+        '保留原字、符号和空格，不拼接不相邻的片段。缺少可引用结论时返回空数组。'
+        '若有可独立核对的状态断言，补 topic（稳定主题）、value（标准化结论）、nature（historical 或 evolving）、'
+        'scope（implementation:组件、policy:范围、requirement:范围；包括条件，不含日期），未知则省略。',
         {"source": chunk},
     )
     facts = payload.get("facts")
@@ -1222,6 +1224,7 @@ def _extract_chunk(chunk: str, completion) -> tuple[list[dict], list[dict]]:
         result[summary.casefold()] = {
             "summary": summary, "keywords": redact_text(" ".join(keywords)),
             "evidence": evidence,
+            **{k: fact.get(k) for k in ("topic", "scope", "value", "nature")},
         }
     return list(result.values()), failures
 
@@ -1285,6 +1288,7 @@ def _commit_source_chunk(repo: Path, row: sqlite3.Row, facts: list[dict], *,
     from amem.candidate_stage import has_prepared_source, stage_extracted
     with _index(repo) as db:
         db.execute("BEGIN IMMEDIATE")
+        from amem.evolution import record_distill
         if (publish_mode or _publish_mode()) == "direct":
             existing = db.execute(
                 "SELECT fingerprint,state,next_offset FROM source WHERE path=?", (row["path"],)
@@ -1292,6 +1296,8 @@ def _commit_source_chunk(repo: Path, row: sqlite3.Row, facts: list[dict], *,
             if (not existing or existing["fingerprint"] != row["fingerprint"]
                     or existing["state"] != "pending" or existing["next_offset"] != offset):
                 return None
+            if offset == 0:
+                record_distill(db, repo, row)
             known = {
                 item["summary"].casefold(): item["id"]
                 for item in db.execute("SELECT id,summary FROM fact WHERE path=?", (row["path"],))
@@ -1340,6 +1346,8 @@ def _commit_source_chunk(repo: Path, row: sqlite3.Row, facts: list[dict], *,
                 or current["project"] != row["project"]
                 or current["state"] != "pending" or current["next_offset"] != offset):
             return None
+        if offset == 0:
+            record_distill(db, repo, row)
         # Never discard or make older formal facts visible with this draft write.
         if db.execute("SELECT 1 FROM fact WHERE path=? LIMIT 1", (row["path"],)).fetchone():
             return None
