@@ -40,12 +40,25 @@ def _attributes():
     return attrs
 
 
+def _redirected(path: Path) -> bool:
+    # TEMP on Windows can use an 8.3 username. Expand aliases without
+    # following junctions before comparing with the resolved target.
+    absolute = path.absolute()
+    resolved = absolute.resolve(strict=True)
+    if resolved == absolute:
+        return False
+    try:
+        return resolved != Path(win32api.GetLongPathName(str(absolute)))
+    except pywintypes.error as exc:
+        raise OSError("Cannot verify Windows path") from exc
+
+
 def check(path: Path, *, directory: bool = False) -> None:
     path = Path(path).absolute()
     info = path.lstat()
     kind = stat.S_ISDIR if directory else stat.S_ISREG
     if (not kind(info.st_mode) or info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
-            or path.resolve(strict=True) != path or (not directory and info.st_nlink != 1)):
+            or _redirected(path) or (not directory and info.st_nlink != 1)):
         raise PermissionError("Unsafe private file or directory")
     try:
         sd = security.GetFileSecurity(str(path), security.OWNER_SECURITY_INFORMATION |
@@ -65,7 +78,7 @@ def check(path: Path, *, directory: bool = False) -> None:
 def ensure_dir(path: Path) -> None:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    if path.parent.resolve() != path.parent.absolute():
+    if _redirected(path.parent):
         raise PermissionError("Refusing redirected private directory")
     try:
         win32file.CreateDirectory(str(path), _attributes())
@@ -83,7 +96,7 @@ def create_private(path: Path) -> int:
 def open_file(path: Path, *, append: bool = False, create: bool = False) -> int:
     """Return a binary descriptor, rejecting junctions, links and special files."""
     path = Path(path).absolute()
-    if path.parent.resolve() != path.parent or ":" in path.name:
+    if _redirected(path.parent) or ":" in path.name:
         raise PermissionError("Unsafe file path")
     try:
         # FILE_APPEND_DATA | FILE_READ_ATTRIBUTES prevents overwriting prior rows.

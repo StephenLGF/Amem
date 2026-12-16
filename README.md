@@ -56,15 +56,35 @@ Markdown 保存原材料，索引用于快速定位证据，热库负责短期�
 
 | 要用什么 | 需要什么 |
 | --- | --- |
-| 本地 CLI、Markdown 库、SQLite 检索与 stdio MCP | Python **3.9+**（标准库含 SQLite）、Bash。用 Git 获取源码。Obsidian 可选。 |
+| 本地 CLI、Markdown 库、SQLite 检索与 stdio MCP | macOS／Linux 用 Python **3.9+**（含 SQLite）和 Bash。Windows 原生用 Python **3.11 或 3.13** 和下方 Windows 依赖。用 Git 获取源码。Obsidian 可选。 |
 | 提炼或让 `ask` 综合回答 | 可访问的 OpenAI 兼容模型服务。只做已有证据的关键词查询，不必配置模型。 |
 | ES 检索加速 | 同机 Elasticsearch，已验证 8.19 系列。可选；不安装 ES 仍能本地检索。普通远程 ES 地址不在本机配置入口范围内。 |
-| 父子任务交接 | 兼容的热上下文适配器，同一台 macOS／Linux 电脑、同一白名单工作区、显式启用。它不是同系统账户下互不信任进程的隔离机制。 |
+| 父子任务交接 | 兼容的热上下文适配器，同一台 macOS／Linux／Windows 电脑、同一白名单工作区、显式启用。Windows 适配器需支持本机握手，见 [Windows 使用说明](docs/windows.md)。它不是同系统账户下互不信任进程的隔离机制。 |
 | 缺证时读指定飞书／Lark 文档 | 仅使用该功能时需要已登录且有权访问对应文档的 `lark-cli`；不会用来扫群。 |
 
 ## 快速上手
 
 ### 1. 运行 CLI
+
+#### Windows 原生（PowerShell）
+
+安装 Git 和 Python，确保终端能运行 `python`。无需 WSL 或 Git Bash 即可使用 CLI 和 MCP。首次安装建议使用独立虚拟环境。
+
+```powershell
+git clone https://github.com/StephenLGF/Amem.git
+Set-Location Amem
+python -m venv .venv
+$env:AMEM_PYTHON = (Resolve-Path .\.venv\Scripts\python.exe).Path
+& $env:AMEM_PYTHON -m pip install -r requirements-windows.txt
+$env:Path = "$PWD\bin;$env:Path"
+amem.cmd --version
+$env:AMEM_REPO = "$HOME\amem-demo"
+amem.cmd status
+```
+
+以上环境变量仅影响当前终端。重新打开 PowerShell 时，在源码目录重新设置 `AMEM_PYTHON` 和 `Path`，试用库还需设置 `AMEM_REPO`。下文的 CLI 命令在 PowerShell 中可用 `amem.cmd` 调用。配置 MCP、访问权限和计划任务见 [Windows 使用说明](docs/windows.md)。
+
+#### macOS / Linux
 
 ```sh
 git clone https://github.com/StephenLGF/Amem.git
