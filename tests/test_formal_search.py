@@ -2,6 +2,7 @@
 
 import hashlib
 import sqlite3
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -67,9 +68,11 @@ class FormalSearchTests(unittest.TestCase):
                     (name, name, source, fp, "example", "监听恢复摘要", excerpt))
                 db.execute("INSERT INTO evolution_review VALUES(?,?,?)", (name, name, "fixture"))
         cli = Path(__file__).resolve().parents[1] / "bin" / "amem"
-        result = subprocess.run([str(cli), "ask", QUERY, "--project", "example", "--no-llm",
+        launcher = ([sys.executable, "-I", "-X", "utf8", str(cli.with_name("amem_windows.py"))]
+                    if sys.platform == "win32" else [str(cli)])
+        result = subprocess.run([*launcher, "ask", QUERY, "--project", "example", "--no-llm",
                                  "--memory-repo", str(self.repo), "--json"],
-                                check=True, text=True, capture_output=True)
+                                check=True, encoding="utf-8", capture_output=True)
         evidence = json.loads(result.stdout)["evidence"]
         self.assertEqual({r["source"] for r in evidence}, {old, staged})
         self.assertTrue(all(r["certification_bonus"] == 0 for r in evidence))

@@ -54,7 +54,7 @@ def _write_config(path, expected, config):
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
             if os.name == "nt":
                 from amem.win_private import check
-                check(Path(temporary))
+                check(temporary)
             else:
                 os.fchmod(stream.fileno(), 0o600)
             json.dump(config, stream, ensure_ascii=False, indent=2)

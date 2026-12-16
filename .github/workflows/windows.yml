@@ -24,3 +24,4 @@ jobs:
       - run: python -X utf8 -m unittest discover -s tests -p test_query_local_only.py -v
       - run: python -X utf8 -m unittest discover -s tests -p test_file_lock.py -v
       - run: python -X utf8 -m unittest discover -s tests -p test_hot_context.py -v
+      - run: python -X utf8 -m unittest discover -s tests -p test_formal_search.py -v
