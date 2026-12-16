@@ -44,7 +44,13 @@ def _write_config(path, expected, config):
     info = config_dir.stat()
     if os.name != "nt" and (info.st_uid != os.getuid() or info.st_mode & 0o022):
         raise ModelError("配置目录必须归当前用户所有，且不能允许组或其他人写入")
-    fd, temporary = tempfile.mkstemp(prefix=".llm-", dir=config_dir)
+    if os.name == "nt":
+        from amem.win_private import create_private
+        from uuid import uuid4
+        temporary = config_dir / (".llm-" + uuid4().hex)
+        fd = create_private(temporary)
+    else:
+        fd, temporary = tempfile.mkstemp(prefix=".llm-", dir=config_dir)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
             if os.name == "nt":

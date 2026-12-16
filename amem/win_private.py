@@ -75,23 +75,31 @@ def ensure_dir(path: Path) -> None:
     check(path, directory=True)
 
 
-def open_file(path: Path, *, append: bool = False) -> int:
+def create_private(path: Path) -> int:
+    """Create a new file with the token user as owner even for elevated users."""
+    return open_file(path, create=True)
+
+
+def open_file(path: Path, *, append: bool = False, create: bool = False) -> int:
     """Return a binary descriptor, rejecting junctions, links and special files."""
     path = Path(path).absolute()
     if path.parent.resolve() != path.parent or ":" in path.name:
         raise PermissionError("Unsafe file path")
     try:
+        # FILE_APPEND_DATA | FILE_READ_ATTRIBUTES prevents overwriting prior rows.
+        access = 0x0084 if append else con.GENERIC_WRITE if create else con.GENERIC_READ
+        disposition = con.CREATE_NEW if create else con.OPEN_ALWAYS if append else con.OPEN_EXISTING
         handle = win32file.CreateFile(
-            str(path), 0x0084 if append else con.GENERIC_READ,
-            con.FILE_SHARE_READ | con.FILE_SHARE_WRITE, _attributes() if append else None,
-            con.OPEN_ALWAYS if append else con.OPEN_EXISTING,
+            str(path), access,
+            con.FILE_SHARE_READ | con.FILE_SHARE_WRITE, _attributes() if append or create else None,
+            disposition,
             win32file.FILE_FLAG_OPEN_REPARSE_POINT, None)
         try:
             info = win32file.GetFileInformationByHandle(handle)
             if (info[0] & (stat.FILE_ATTRIBUTE_REPARSE_POINT | stat.FILE_ATTRIBUTE_DIRECTORY)
                     or (append and info[7] != 1)):
                 raise PermissionError("Unsafe file handle")
-            flags = os.O_BINARY | (os.O_WRONLY if append else os.O_RDONLY)
+            flags = os.O_BINARY | (os.O_WRONLY if append or create else os.O_RDONLY)
             fd = msvcrt.open_osfhandle(int(handle), flags)
         except BaseException:
             handle.Close()
@@ -99,6 +107,8 @@ def open_file(path: Path, *, append: bool = False) -> int:
         handle.Detach()  # the CRT descriptor now owns the Windows handle
         return fd
     except pywintypes.error as exc:
+        if exc.winerror in (80, 183):
+            raise FileExistsError(str(path)) from exc
         if exc.winerror in (2, 3):
             raise FileNotFoundError(str(path)) from exc
         raise OSError("Cannot open Windows file") from exc

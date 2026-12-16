@@ -70,7 +70,7 @@ def _history_db(repo: Path | str, *, write: bool):
     if directory.is_relative_to(vault):
         raise ValueError("query history location overlaps the Vault")
     if os.name == "nt":
-        from amem.win_private import check, ensure_dir
+        from amem.win_private import check, create_private, ensure_dir
         if write:
             ensure_dir(directory)
         else:
@@ -78,7 +78,7 @@ def _history_db(repo: Path | str, *, write: bool):
         path = directory / (hashlib.sha256(os.fsencode(vault)).hexdigest() + ".sqlite3")
         if write:
             try:
-                path.touch(exist_ok=False)
+                os.close(create_private(path))
             except FileExistsError:
                 pass
         check(path)
