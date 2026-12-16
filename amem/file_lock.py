@@ -65,7 +65,9 @@ def _prepare_fd(fd: int) -> None:
 def _lock_windows(fd: int, blocking: bool) -> bool:  # pragma: no cover - native path is Windows-only
     while True:
         try:
-            os.lseek(fd, 0, os.SEEK_SET)
+            # Initializing a previously empty lock file can itself conflict with
+            # another process's mandatory byte lock; treat that as contention.
+            _prepare_fd(fd)
             # LK_LOCK retries for about ten seconds and then raises. Repeat it so
             # blocking=True really waits until acquisition rather than timing out.
             mode = msvcrt.LK_LOCK if blocking else msvcrt.LK_NBLCK
@@ -141,8 +143,6 @@ class FileLock:
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             fd = os.open(self.path, os.O_CREAT | os.O_RDWR | getattr(os, "O_BINARY", 0), 0o600)
-            if _IS_WINDOWS:
-                _prepare_fd(fd)
             acquired = _lock_fd(fd, wait)
         except BaseException:
             state.guard.release()

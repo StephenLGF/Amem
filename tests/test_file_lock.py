@@ -130,6 +130,11 @@ with FileLock(sys.argv[1]):
         self.assertEqual(child.returncode, 0, stdout + stderr)
         self.assertEqual(acquired.read_text(encoding="utf-8"), "acquired")
 
+    def test_windows_busy_first_byte_is_contention(self) -> None:
+        with mock.patch.object(file_lock_module, "_prepare_fd",
+                               side_effect=PermissionError(errno.EACCES, "busy")):
+            self.assertFalse(file_lock_module._lock_windows(99, blocking=False))
+
     def test_windows_nonblocking_and_indefinite_blocking_primitives(self) -> None:
         class FakeMsvcrt:
             LK_LOCK = 1
