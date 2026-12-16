@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 import subprocess
 import tempfile
 import uuid
@@ -12,12 +13,8 @@ from datetime import datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from amem.file_lock import FileLock
 from amem.redact import redact_text
-
-try:
-    import fcntl
-except ImportError:  # pragma: no cover
-    fcntl = None  # type: ignore
 
 DEFAULT_MEMORY_REPO = Path.home() / "agent-memory"
 DAILY_READING = "## 看了什么"
@@ -41,41 +38,54 @@ def resolve_memory_repo(memory_repo: Path | str | None = None) -> Path:
 
 def _lock_path_for(repo: Path) -> Path:
     # Keep lock file outside the git repo so git status never sees an untracked .lock.
-    safe = re.sub(r"[^0-9A-Za-z._-]+", "_", str(repo.resolve())).strip("_")[-64:] or "default"
+    # Windows paths are case-insensitive, so case variants must share one lock.
+    normalized = os.path.normcase(str(repo.resolve()))
+    safe = re.sub(r"[^0-9A-Za-z._-]+", "_", normalized).strip("_")[-64:] or "default"
     return Path(tempfile.gettempdir()) / f"amem-{safe}.lock"
 
 
-class _RepoLock:
+class _RepoLock(FileLock):
     def __init__(self, repo: Path) -> None:
-        self.path = _lock_path_for(repo)
-        self.fd: int | None = None
-
-    def __enter__(self) -> "_RepoLock":
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600)
-        if fcntl is not None:
-            fcntl.flock(self.fd, fcntl.LOCK_EX)
-        return self
-
-    def __exit__(self, *exc: object) -> None:
-        if self.fd is not None:
-            if fcntl is not None:
-                fcntl.flock(self.fd, fcntl.LOCK_UN)
-            os.close(self.fd)
-            self.fd = None
+        super().__init__(_lock_path_for(repo))
 
 
 def atomic_write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    original_mode: int | None = None
+    made_writable = False
+    replaced = False
+    if not path.is_symlink():
+        try:
+            original_mode = stat.S_IMODE(path.stat().st_mode)
+        except FileNotFoundError:
+            pass
     try:
-        tmp.write_text(text, encoding="utf-8")
+        # Windows refuses to replace a read-only destination. Lift only that
+        # attribute for the replace, and put the original mode on the temp file
+        # beforehand so the destination never changes to a more permissive mode.
+        if os.name == "nt" and original_mode is not None and not original_mode & stat.S_IWUSR:
+            path.chmod(original_mode | stat.S_IWUSR)
+            made_writable = True
+        with tmp.open("w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+        if original_mode is not None:
+            tmp.chmod(original_mode)
         tmp.replace(path)
+        replaced = True
     finally:
+        if made_writable and not replaced:
+            path.chmod(original_mode)
         try:
             tmp.unlink()
         except FileNotFoundError:
             pass
+        except PermissionError:
+            # A failed replace on Windows can leave a read-only temp behind.
+            if os.name != "nt":
+                raise
+            tmp.chmod(0o600)
+            tmp.unlink()
     # 写入锁：受管记忆文件由 amem 登记基线并回设只读。
     # 锁出错绝不中断业务写入，但必须告警，避免"静默失锁"。
     try:

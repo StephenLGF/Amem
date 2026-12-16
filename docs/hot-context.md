@@ -1,7 +1,7 @@
 # AMem 热上下文（本机、显式启用）
 
 热上下文独立于 `ingest/distill/exam` 和长期检索。在一个本机用户账户下
-启动一个共享服务；不要求 Elasticsearch。Linux/macOS Unix socket，
+启动一个共享服务，无需 Elasticsearch。Windows 原生步骤见 [Windows 热上下文](windows.md#热上下文)。下文说明 Linux/macOS 的 Unix socket，
 目录必须归当前用户、权限为 0700。服务启动时固定唯一允许的工作区，并生成仅属主可读的凭证；直接 CLI 读写是这个用户的管理接口，不应直接交给互不信任的 Agent。目录用短路径避免 Unix socket 路径长度限制：
 
 ```sh

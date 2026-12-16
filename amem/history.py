@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import sqlite3
@@ -14,7 +15,8 @@ from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
 from typing import Any, Iterable, Iterator
-from urllib.parse import unquote, urlparse
+from urllib.parse import urlparse
+from urllib.request import url2pathname
 
 from amem.deliveries import Artifact, collect_artifacts, render_artifacts
 from amem.git_stats import collect_git_report, render_git_section
@@ -248,7 +250,7 @@ def _to_local_dt(raw: Any) -> datetime | None:
 def _uri_to_path(uri: str) -> str:
     text = str(uri or "").strip()
     if text.startswith("file://"):
-        return unquote(urlparse(text).path)
+        return url2pathname(urlparse(text).path)
     return text
 
 
@@ -748,6 +750,8 @@ def _cursor_json(raw: str | bytes) -> Any:
 
 def collect_cursor(home: Path) -> list[ConversationRecord]:
     user_dir = home / "Library" / "Application Support" / "Cursor" / "User"
+    if os.name == "nt":
+        user_dir = home / "AppData" / "Roaming" / "Cursor" / "User"
     db_path = user_dir / "globalStorage" / "state.vscdb"
     metadata: dict[str, dict] = {}
     headers: dict[str, list] = {}

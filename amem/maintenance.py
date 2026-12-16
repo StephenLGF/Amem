@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 from contextlib import ExitStack
 from datetime import date, datetime
 from pathlib import Path
+from amem.paths import state_dir
 
 from amem import backlog
+from amem.file_lock import FileLock
 from amem.knowledge import distill, find_knowledge, ingested_pending, isolate_evaluation_sources, maintenance_pending, status
 from amem.llm import ModelError, complete_json, model_configured
 from amem.redact import redact_text
@@ -239,13 +240,12 @@ def _scheduled_recheck_limit() -> int:
 
 
 def main() -> None:
-    cache = Path.home() / "Library" / "Application Support" / "amem"
+    cache = state_dir()
     cache.mkdir(parents=True, exist_ok=True)
-    with (cache / "knowledge-maintenance.lock").open("a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return
+    lock = FileLock(cache / "knowledge-maintenance.lock")
+    if not lock.acquire(blocking=False):
+        return
+    try:
         repo = resolve_memory_repo()
         summary = run_ingest_only(repo, limit=backlog.load_config().daily_max_per_run,
                                   use_tb=os.environ.get("AMEM_DISTILL_BACKEND") == "tb")
@@ -264,6 +264,8 @@ def main() -> None:
         print(json.dumps(summary, ensure_ascii=False), flush=True)
         if summary["errors"]:
             raise SystemExit(1)
+    finally:
+        lock.release()
 
 
 if __name__ == "__main__":

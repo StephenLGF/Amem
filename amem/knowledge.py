@@ -14,6 +14,7 @@ from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 from itertools import islice
 from pathlib import Path
+from amem.paths import state_dir
 
 from amem.daily_summary import summarize_daily
 from amem.llm import ModelError, complete_json, model_configured
@@ -180,7 +181,7 @@ def _evaluation_rules(repo: Path) -> dict[str, str]:
         _add_evaluation_rule(rules, repo, source, "evaluation_artifact")
     _add_evaluation_rule(
         rules, repo,
-        Path.home() / "Library" / "Application Support" / "amem" / "self-exam.json",
+        state_dir() / "self-exam.json",
         "evaluation_artifact",
     )
 

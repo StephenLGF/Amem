@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from amem.file_io import open_regular
 from pathlib import Path
 import re
 import selectors
@@ -90,7 +91,7 @@ def _read_code_file(root: Path, relative: str, budget: int) -> bytes | None:
     try:
         if path.resolve(strict=True) != path:
             return None
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        fd = open_regular(path)
         try:
             meta = os.fstat(fd)
             if not stat.S_ISREG(meta.st_mode) or not 0 < meta.st_size <= min(MAX_FILE, budget):

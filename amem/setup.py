@@ -4,6 +4,7 @@ import argparse
 import getpass
 import json
 import os
+from amem.file_io import open_regular
 import stat
 import sys
 import tempfile
@@ -14,12 +15,15 @@ from amem.llm import ModelError, _model_config_path, _validate_base
 
 def _load_owned_regular(path):
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        if os.name == "nt":
+            from amem.win_private import check
+            check(path)
+        fd = open_regular(path)
     except FileNotFoundError:
         return None, {}
     with os.fdopen(fd, "r", encoding="utf-8") as stream:
         info = os.fstat(stream.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+        if not stat.S_ISREG(info.st_mode) or (os.name != "nt" and info.st_uid != os.getuid()) or info.st_nlink != 1:
             raise ModelError("拒绝读取非本人独占的普通配置文件")
         old = json.loads(stream.read(65537))
         if not isinstance(old, dict):
@@ -29,16 +33,30 @@ def _load_owned_regular(path):
 
 def _write_config(path, expected, config):
     config_dir = path.parent
-    config_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if os.name == "nt":
+        from amem.win_private import ensure_dir
+        ensure_dir(config_dir)
+    else:
+        config_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     if config_dir.resolve() != config_dir:
         raise ModelError("拒绝写入经过符号链接的配置目录")
     info = config_dir.stat()
-    if info.st_uid != os.getuid() or info.st_mode & 0o022:
+    if os.name != "nt" and (info.st_uid != os.getuid() or info.st_mode & 0o022):
         raise ModelError("配置目录必须归当前用户所有，且不能允许组或其他人写入")
-    fd, temporary = tempfile.mkstemp(prefix=".llm-", dir=config_dir)
+    if os.name == "nt":
+        from amem.win_private import create_private
+        from uuid import uuid4
+        temporary = config_dir / (".llm-" + uuid4().hex)
+        fd = create_private(temporary)
+    else:
+        fd, temporary = tempfile.mkstemp(prefix=".llm-", dir=config_dir)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            os.fchmod(stream.fileno(), 0o600)
+            if os.name == "nt":
+                from amem.win_private import check
+                check(Path(temporary))
+            else:
+                os.fchmod(stream.fileno(), 0o600)
             json.dump(config, stream, ensure_ascii=False, indent=2)
             stream.write("\n")
             stream.flush()

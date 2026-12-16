@@ -8,20 +8,30 @@ import secrets
 import os
 from pathlib import Path
 import socket
-from socketserver import StreamRequestHandler, UnixStreamServer
+from socketserver import StreamRequestHandler, TCPServer
+try:
+    from socketserver import UnixStreamServer
+except ImportError:  # Python on Windows may not provide AF_UNIX.
+    UnixStreamServer = None
 import stat
 import time
 
 LIMIT = 32768
 TTL = 86400
 TERMINAL = {"done", "failed", "canceled"}
+_WINDOWS = os.name == "nt"
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+
+
+def _supports_af_unix():
+    return hasattr(socket, "AF_UNIX") and UnixStreamServer is not None
 
 
 class Context:
     def __init__(self, snapshot, clock=time.time):
         self.snapshot = snapshot
         self.clock = clock
-        self.rows = json.loads(snapshot.read_text()) if snapshot.exists() else {}
+        self.rows = json.loads(snapshot.read_text(encoding="utf-8")) if snapshot.exists() else {}
 
     def request(self, p):
         now = self.clock()
@@ -80,8 +90,8 @@ class Context:
             raise ValueError("hot context capacity reached")
         updated = {**self.rows, key: row}
         temp = self.snapshot.with_suffix(".tmp")
-        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, "w") as file:
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as file:
             json.dump(updated, file, ensure_ascii=False)
             file.flush()
             os.fsync(file.fileno())
@@ -94,6 +104,14 @@ class Handler(StreamRequestHandler):
     def handle(self):
         self.connection.settimeout(2)
         try:
+            if self.server.address_family == socket.AF_INET:
+                # Prove the endpoint owns the private token before the client
+                # sends its context. A crashed process can leave a stale port.
+                challenge = self.rfile.readline(66)
+                if len(challenge) != 65 or not challenge.endswith(b"\n"):
+                    raise ValueError("missing challenge")
+                proof = hmac.digest(self.server.token.encode(), challenge, "sha256")
+                self.wfile.write(proof.hex().encode() + b"\n")
             line = self.rfile.readline(LIMIT + 1)
             if len(line) > LIMIT:
                 raise ValueError("request too large")
@@ -110,41 +128,79 @@ class Handler(StreamRequestHandler):
 
 
 def request(sockpath, payload, timeout=0.3):
+    if os.name == "nt":
+        from amem.win_private import check
+        check(Path(sockpath).parent, directory=True)
     token = Path(sockpath).parent.joinpath("producer.token").read_text().strip()
     payload = {**payload, "token": token}
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+    if _WINDOWS and not _supports_af_unix():
+        port = int(Path(sockpath).parent.joinpath("hot.port").read_text().strip())
+        if not 0 < port < 65536:
+            raise ValueError("invalid hot context port")
+        family = socket.AF_INET
+        address = ("127.0.0.1", port)
+    else:
+        family = socket.AF_UNIX
+        address = str(sockpath)
+    with socket.socket(family, socket.SOCK_STREAM) as sock:
         sock.settimeout(timeout)
-        sock.connect(str(sockpath))
-        sock.sendall(json.dumps(payload, ensure_ascii=False).encode() + b"\n")
+        sock.connect(address)
         with sock.makefile("rb") as file:
+            if family == socket.AF_INET:
+                challenge = secrets.token_hex(32).encode() + b"\n"
+                sock.sendall(challenge)
+                proof = hmac.digest(token.encode(), challenge, "sha256")
+                if not hmac.compare_digest(file.readline(66), proof.hex().encode() + b"\n"):
+                    raise ValueError("invalid hot context endpoint")
+            sock.sendall(json.dumps(payload, ensure_ascii=False).encode() + b"\n")
             return json.loads(file.readline(1024 * 1024))
 
 
 def serve(directory, workspace):
-    import fcntl
+    if _WINDOWS:
+        from amem.win_private import check, ensure_dir
 
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    info = directory.lstat()
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-        raise ValueError("hot context directory must be private and owned by the service user")
+        ensure_dir(directory)
+        check(directory, directory=True)
+    else:
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        info = directory.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise ValueError("hot context directory must be private and owned by the service user")
     path = directory / "hot.sock"
-    with (directory / "server.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    port_path = directory / "hot.port"
+    from amem.file_lock import FileLock
+    with FileLock(directory / "server.lock", blocking=False):
         path.unlink(missing_ok=True)
+        if _WINDOWS:
+            port_path.unlink(missing_ok=True)
         token_path = directory / "producer.token"
         if not token_path.exists():
             fd = os.open(token_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-            with os.fdopen(fd, "w") as file:
+            with os.fdopen(fd, "w", encoding="utf-8") as file:
                 file.write(secrets.token_urlsafe(32))
-        with UnixStreamServer(str(path), Handler) as server:
-            path.chmod(0o600)
+        loopback = _WINDOWS and not _supports_af_unix()
+        server_class = TCPServer if loopback else UnixStreamServer
+        address = ("127.0.0.1", 0) if loopback else str(path)
+        with server_class(address, Handler) as server:
+            if not _WINDOWS:
+                path.chmod(0o600)
             server.token = token_path.read_text().strip()
             server.workspace = str(Path(workspace).resolve())
             server.context = Context(directory / "recovery.json")
             try:
+                if loopback:
+                    port_temp = port_path.with_name("hot.port.tmp")
+                    fd = os.open(port_temp, os.O_CREAT | os.O_TRUNC | os.O_WRONLY | _NOFOLLOW, 0o600)
+                    with os.fdopen(fd, "w", encoding="ascii") as file:
+                        file.write(str(server.server_address[1]))
+                    os.replace(port_temp, port_path)
                 server.serve_forever()
             finally:
                 path.unlink(missing_ok=True)
+                if loopback:
+                    port_path.unlink(missing_ok=True)
+                    port_temp.unlink(missing_ok=True)
 
 
 def main():

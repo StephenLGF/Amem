@@ -46,7 +46,27 @@ Markdown 保存原材料，索引用于快速定位证据，热库负责短期�
 
 ## 依赖与快速上手
 
-需要 Python **3.9+**（含标准库 SQLite）、Bash；用 Git 获取源码。Obsidian 可选。只查已有证据不需要模型；提炼或生成综合回答需要能访问的 OpenAI 兼容模型。只有补读指定飞书／Lark 文档时，才需要已登录且有权限的 `lark-cli`。
+macOS 和 Linux 使用 Python **3.9+**（含标准库 SQLite）和 Bash。Windows 原生使用 Python **3.11 或 3.13** 和下方 Windows 依赖。用 Git 获取源码。Obsidian 可选。只查已有证据不需要模型；提炼或生成综合回答需要能访问的 OpenAI 兼容模型。只有补读指定飞书／Lark 文档时，才需要已登录且有权限的 `lark-cli`。
+
+### Windows 原生（PowerShell）
+
+安装 Git 和 Python，确保终端能运行 `python`。无需 WSL 或 Git Bash 即可使用 CLI 和 MCP。首次安装建议使用独立虚拟环境。
+
+```powershell
+git clone --branch 1.0 https://github.com/StephenLGF/Amem.git
+Set-Location Amem
+python -m venv .venv
+$env:AMEM_PYTHON = (Resolve-Path .\.venv\Scripts\python.exe).Path
+& $env:AMEM_PYTHON -m pip install -r requirements-windows.txt
+$env:Path = "$PWD\bin;$env:Path"
+amem.cmd --version
+$env:AMEM_REPO = "$HOME\amem-demo"
+amem.cmd status
+```
+
+以上环境变量仅影响当前终端。重新打开 PowerShell 时，在源码目录重新设置 `AMEM_PYTHON` 和 `Path`，试用库还需设置 `AMEM_REPO`。下文的 CLI 命令在 PowerShell 中可用 `amem.cmd` 调用。配置 MCP、访问权限和计划任务见 [Windows 使用说明](docs/windows.md)。
+
+### macOS / Linux
 
 ```sh
 git clone --branch 1.0 https://github.com/StephenLGF/Amem.git
