@@ -22,3 +22,5 @@ jobs:
       - run: python -X utf8 -m unittest discover -s tests -p test_native_windows.py -v
       - run: python -X utf8 -m unittest discover -s tests -p test_mcp_contract.py -v
       - run: python -X utf8 -m unittest discover -s tests -p test_elastic.py -v
+      - run: python -X utf8 -m unittest discover -s tests -p test_file_lock.py -v
+      - run: python -X utf8 -m unittest discover -s tests -p test_hot_context.py -v

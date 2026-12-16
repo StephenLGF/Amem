@@ -137,18 +137,17 @@ class FileLock:
             self._depth += 1
             return True
 
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(
-            self.path,
-            os.O_CREAT | os.O_RDWR | getattr(os, "O_BINARY", 0),
-            0o600,
-        )
+        fd = None
         try:
-            _prepare_fd(fd)
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(self.path, os.O_CREAT | os.O_RDWR | getattr(os, "O_BINARY", 0), 0o600)
+            if _IS_WINDOWS:
+                _prepare_fd(fd)
             acquired = _lock_fd(fd, wait)
         except BaseException:
-            os.close(fd)
             state.guard.release()
+            if fd is not None:
+                os.close(fd)
             raise
         if not acquired:
             os.close(fd)
