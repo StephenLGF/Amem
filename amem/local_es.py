@@ -23,6 +23,13 @@ def _invalid() -> ElasticConfigError:
 
 
 def _open_config(home: Path) -> bytes:
+    if os.name == "nt":
+        from amem.win_private import check, open_file
+        path = home.resolve() / ".local/share/amem-es/client.json"
+        check(path)
+        check(path.parent, directory=True)
+        with os.fdopen(open_file(path), "rb") as source:
+            return source.read(_MAX_CONFIG_BYTES + 1)
     nofollow = getattr(os, "O_NOFOLLOW", None)
     directory = getattr(os, "O_DIRECTORY", None)
     if nofollow is None or directory is None:

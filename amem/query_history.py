@@ -69,6 +69,27 @@ def _history_db(repo: Path | str, *, write: bool):
     vault = Path(repo).resolve()
     if directory.is_relative_to(vault):
         raise ValueError("query history location overlaps the Vault")
+    if os.name == "nt":
+        from amem.win_private import check, ensure_dir
+        if write:
+            ensure_dir(directory)
+        else:
+            check(directory, directory=True)
+        path = directory / (hashlib.sha256(os.fsencode(vault)).hexdigest() + ".sqlite3")
+        if write:
+            try:
+                path.touch(exist_ok=False)
+            except FileExistsError:
+                pass
+        check(path)
+        uri = path.as_uri() + ("?mode=rw" if write else "?mode=ro")
+        db = sqlite3.connect(uri, uri=True, timeout=0.55)
+        try:
+            with db:
+                yield db
+        finally:
+            db.close()
+        return
     if write:
         directory.mkdir(mode=0o700, exist_ok=True)
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC

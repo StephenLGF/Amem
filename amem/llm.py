@@ -30,6 +30,9 @@ def _model_config_path() -> Path:
 def _model_settings() -> tuple[str, str, str]:
     path = _model_config_path()
     try:
+        if os.name == "nt":
+            from amem.win_private import check
+            check(path)
         local = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         local = {}
@@ -44,7 +47,7 @@ def _model_settings() -> tuple[str, str, str]:
     if isinstance(local.get("api_key"), str) and base == str(local.get("base_url") or "").strip().rstrip("/"):
         info = path.lstat()
         if (path.resolve() == path and stat.S_ISREG(info.st_mode) and info.st_nlink == 1
-                and info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o600):
+                and (os.name == "nt" or (info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o600))):
             local_key = local["api_key"]
     key = (os.environ.get("AMEM_LLM_API_KEY") or (os.environ.get("MOARK_API_KEY") if is_moark else "")
            or local_key or (stored_moark_key() if is_moark else "") or "").strip()

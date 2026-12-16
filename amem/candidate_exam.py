@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from amem.file_io import open_regular
 import re
 import sqlite3
 import stat
@@ -176,8 +177,7 @@ def _read_regular_source(repo: Path, relative: object, fingerprint: object) -> s
         resolved = candidate.resolve(strict=True)
         if resolved != candidate or not resolved.is_relative_to(root):
             raise _SourceError("source_outside_vault")
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-        descriptor = os.open(str(candidate), flags)
+        descriptor = open_regular(candidate)
         try:
             opened = os.fstat(descriptor)
             if (not stat.S_ISREG(opened.st_mode)

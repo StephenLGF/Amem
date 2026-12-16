@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from amem.file_io import open_regular
 from pathlib import Path, PurePosixPath
 import re
 import stat
@@ -33,7 +34,7 @@ def source_id(repo: Path, path: str) -> str | None:
                 return None
             if not stat.S_ISREG(match.lstat().st_mode):
                 return None
-            with os.fdopen(os.open(match, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as fd:
+            with os.fdopen(open_regular(match), "rb") as fd:
                 if not stat.S_ISREG(os.fstat(fd.fileno()).st_mode):
                     return None
                 raw = fd.read(MAX_FRONTMATTER_BYTES)

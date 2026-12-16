@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from amem.file_io import open_regular
 import re
 import stat
 from functools import lru_cache
@@ -40,7 +41,10 @@ def stored_moark_key() -> str:
     path = Path.home() / ".config" / "amem" / "moark.key"
     try:
         metadata = path.lstat()
-        if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid()
+        if os.name == "nt":
+            from amem.win_private import check
+            check(path)
+        elif (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid()
                 or metadata.st_mode & 0o077):
             return ""
         return path.read_text(encoding="utf-8").strip()
@@ -55,11 +59,14 @@ def stored_amem_llm_key() -> str:
     try:
         if path.resolve() != path:
             return ""
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        if os.name == "nt":
+            from amem.win_private import check
+            check(path)
+        fd = open_regular(path)
         with os.fdopen(fd, "rb") as stream:
             info = os.fstat(stream.fileno())
-            if (not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600
-                    or info.st_uid != os.getuid() or info.st_nlink != 1
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                    or (os.name != "nt" and (stat.S_IMODE(info.st_mode) != 0o600 or info.st_uid != os.getuid()))
                     or info.st_size > size_limit):
                 return ""
             raw = stream.read(size_limit + 1)

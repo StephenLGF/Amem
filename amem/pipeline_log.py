@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+from amem.file_io import open_regular
 import re
 import sqlite3
 import stat
@@ -65,13 +66,13 @@ def record_event(repo, kind, *, agent="", project="", source="", source_day="",
                    source_day=_day(source_day), backend=_choice(backend, BACKENDS),
                    outcome=_choice(outcome, OUTCOMES), count=_count(count))
         line = (json.dumps(row, separators=(",", ":"), ensure_ascii=True) + "\n").encode("ascii")
-        fd = os.open(folder / NAMES[kind], os.O_CREAT | os.O_APPEND | os.O_WRONLY |
-                     os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        fd = open_regular(folder / NAMES[kind], append=True)
         try:
             s = os.fstat(fd)
             if not stat.S_ISREG(s.st_mode) or s.st_nlink != 1:
                 return False
-            os.fchmod(fd, 0o600)
+            if os.name != "nt":
+                os.fchmod(fd, 0o600)
             return os.write(fd, line) == len(line)
         finally:
             os.close(fd)
@@ -81,7 +82,7 @@ def record_event(repo, kind, *, agent="", project="", source="", source_day="",
 
 def _observations(repo, kind):
     try:
-        fd = os.open(_folder(repo) / NAMES[kind], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        fd = open_regular(_folder(repo) / NAMES[kind])
         with os.fdopen(fd, "rb") as stream:
             meta = os.fstat(stream.fileno())
             if not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1:
