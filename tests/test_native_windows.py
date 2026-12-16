@@ -50,6 +50,35 @@ class NativeTests(unittest.TestCase):
         tools = json.loads(self.cli("mcp", data=json.dumps(message) + "\n"))["result"]["tools"]
         self.assertIn("memory_search", {tool["name"] for tool in tools})
 
+    def test_lock_and_daily(self):
+        self.repo.mkdir()
+        subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
+        self.cli("lock", "install", "--memory-repo", str(self.repo))
+        try:
+            for title in ("开始", "完成"):
+                self.cli("daily", "log", "--agent", "codex", "--project", "demo",
+                         "--key", "native-demo", "--title", title, "--summary", "中文摘要",
+                         "--status", "done", "--memory-repo", str(self.repo))
+            self.cli("lock", "check", "--memory-repo", str(self.repo))
+            daily = next((self.repo / "daily").glob("*.md"))
+            self.assertIn("完成", daily.read_text(encoding="utf-8"))
+            subprocess.run(["git", "-C", str(self.repo), "add", "daily"], check=True)
+            self.cli("lock", "verify-staged", "--memory-repo", str(self.repo))
+            env = dict(os.environ, AMEM_BIN=(BIN / "amem").as_posix(),
+                       AMEM_PYTHON=Path(sys.executable).as_posix())
+            subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=Test",
+                            "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false",
+                            "commit", "-qm", "check staged content"], env=env, check=True)
+        finally:
+            self.cli("lock", "unlock", "--memory-repo", str(self.repo))
+
+    def test_scheduled_modules(self):
+        from amem import autosync, maintenance
+        from amem.paths import state_dir
+        self.assertTrue(callable(autosync.main) and callable(maintenance.main))
+        if os.name == "nt":
+            self.assertEqual(state_dir(), self.root / "amem")
+
     def test_private_storage(self):
         profile = self.root / ".config/amem/llm.json"
         config = {"api_key": "private-fixture-key"}

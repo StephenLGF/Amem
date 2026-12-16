@@ -6,6 +6,7 @@ import json
 import sqlite3
 from contextlib import closing
 from pathlib import Path
+from amem.paths import state_dir
 from typing import Any
 
 
@@ -53,7 +54,7 @@ def _pending_counts(repo: Path, daily_since: str | None) -> tuple[int | None, in
 
 def read_status(memory_repo: Path) -> dict[str, dict[str, str | int | None]]:
     """Return only the public status fields; do not initialize any storage."""
-    cache = Path.home() / "Library" / "Application Support" / "amem"
+    cache = state_dir()
     archive = _read_state(cache / "archive-sync.json")
     maintenance = _read_state(cache / "knowledge-maintenance.json")
     daily_since = _text(maintenance.get("daily_since"))

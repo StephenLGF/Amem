@@ -2,15 +2,16 @@
 
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 from contextlib import nullcontext
 from datetime import date, datetime, timedelta
 from functools import partial
 from pathlib import Path
+from amem.paths import state_dir
 
 import amem.feishu
+from amem.file_lock import FileLock
 from amem.history import sync_history
 from amem.store import atomic_write_text
 from amem.tb_distill import run_cleanup_tasks, tb_task_pool
@@ -128,14 +129,13 @@ def _partial_summary(summary: dict, previous: dict) -> dict:
 def main() -> None:
     import zstandard  # Fail visibly if this runtime cannot decode DSH transcripts.
 
-    cache = Path.home() / "Library" / "Application Support" / "amem"
+    cache = state_dir()
     cache.mkdir(parents=True, exist_ok=True)
     state = cache / "archive-sync.json"
-    with (cache / "archive-sync.lock").open("a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return
+    lock = FileLock(cache / "archive-sync.lock")
+    if not lock.acquire(blocking=False):
+        return
+    try:
         started = datetime.now().astimezone()
         previous = _read_state(state)
         since = _sync_since(state, started.date())
@@ -174,6 +174,8 @@ def main() -> None:
             raise
         atomic_write_text(state, json.dumps(summary, ensure_ascii=False, indent=2) + "\n")
         print(json.dumps(summary, ensure_ascii=False), flush=True)
+    finally:
+        lock.release()
 
 
 if __name__ == "__main__":

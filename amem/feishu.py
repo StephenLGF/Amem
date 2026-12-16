@@ -10,6 +10,7 @@ import subprocess
 from collections import defaultdict
 from datetime import datetime, timedelta
 from pathlib import Path
+from amem.paths import state_dir
 from typing import Any, Callable
 
 from amem.docs_index import (
@@ -28,7 +29,7 @@ from amem.store import (
     resolve_memory_repo,
 )
 
-DEFAULT_STATE_DIR = Path.home() / "Library" / "Application Support" / "amem"
+DEFAULT_STATE_DIR = state_dir()
 DEFAULT_STATE_FILE = DEFAULT_STATE_DIR / "feishu-sync-state.json"
 DEFAULT_CONFIG_FILE = DEFAULT_STATE_DIR / "feishu-chats.json"
 

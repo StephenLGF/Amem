@@ -22,6 +22,8 @@ import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from amem.file_lock import FileLock
+
 LOCK_REL = ".amem/lock.json"
 HOOK_MARKER = "# amem write-lock pre-commit guard"
 READONLY_MODE = 0o444
@@ -183,16 +185,9 @@ def record_write_for_path(path: Path | str, via: str = "amem") -> None:
     record_write(root, [path], via=via)
 
 
-def _repo_write_lock(repo: Path):
+def _repo_write_lock(repo: Path) -> FileLock:
     """跨进程串行化基线写入（autosync / hook / 手工命令可能并发）。"""
-    handle = open(repo / ".amem" / "lock.lock", "a+", encoding="utf-8")  # noqa: SIM115
-    try:
-        import fcntl
-
-        fcntl.flock(handle, fcntl.LOCK_EX)
-    except (ImportError, OSError):
-        pass
-    return handle
+    return FileLock(repo / ".amem" / "lock.lock")
 
 
 def record_write(repo: Path | str, paths: list[Path | str], via: str = "amem") -> None:
@@ -201,17 +196,8 @@ def record_write(repo: Path | str, paths: list[Path | str], via: str = "amem") -
     锁本身出错绝不能吞掉业务写入，但必须显式告警，避免"静默失锁"。
     """
     target_repo = Path(repo).expanduser().resolve()
-    handle = _repo_write_lock(target_repo)
-    try:
+    with _repo_write_lock(target_repo):
         _record_write_locked(target_repo, paths, via)
-    finally:
-        import fcntl
-
-        try:
-            fcntl.flock(handle, fcntl.LOCK_UN)
-        except (ImportError, OSError):
-            pass
-        handle.close()
 
 
 def _record_write_locked(repo: Path, paths: list[Path | str], via: str) -> None:
@@ -311,11 +297,17 @@ def staged_violations(repo: Path) -> tuple[list[str], str]:
         if not is_managed_rel(rel):
             continue
         entry = files.get(rel)
-        blob = _git(repo, "cat-file", "-p", f":{rel}")
+        blob = subprocess.run(
+            ["git", "-C", str(repo), "cat-file", "-p", f":{rel}"],
+            capture_output=True,
+            check=False,
+        )
         if blob.returncode != 0:
             problems.append(f"{rel}：暂存区内容不可读")
             continue
-        digest = _sha256_bytes(blob.stdout.encode("utf-8") if isinstance(blob.stdout, str) else blob.stdout)
+        # Hash the exact blob bytes. Text-mode universal newlines would turn a
+        # staged CRLF file into LF on Windows and falsely reject a valid write.
+        digest = _sha256_bytes(blob.stdout)
         if entry is None:
             problems.append(f"{rel}：未经 amem 登记（新文件必须通过 amem submit / lock adopt 写入）")
         elif digest != entry.get("sha256"):
@@ -340,7 +332,17 @@ if [ -z "$AMEM_BIN" ] || [ ! -x "$AMEM_BIN" ]; then
   echo "amem: 找不到 amem 命令，无法校验受管记忆文件；请设置 AMEM_BIN 后重试" >&2
   exit 1
 fi
-exec "$AMEM_BIN" lock verify-staged --memory-repo "$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+# Windows Git Bash 常只有 python（没有 python3），供 bin/amem 启动器使用。
+if [ -z "${{PYTHON:-}}" ] && ! command -v python3 >/dev/null 2>&1 && command -v python >/dev/null 2>&1; then
+  PYTHON=python
+  export PYTHON
+fi
+REPO="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+# 原生 Windows Python 不认识 Git Bash 的 /c/... 路径。
+if command -v cygpath >/dev/null 2>&1; then
+  REPO="$(cygpath -w "$REPO")"
+fi
+exec "$AMEM_BIN" lock verify-staged --memory-repo "$REPO"
 """
 
 
@@ -377,7 +379,9 @@ def install_hook(repo: Path) -> bool:
             backup = path.with_name(f"{path.name}.amem-backup-{datetime.now(CN_TZ):%Y%m%d%H%M%S}")
             backup.write_text(text, encoding="utf-8")
             backup.chmod(0o755)
-    path.write_text(HOOK_SCRIPT, encoding="utf-8")
+    # Path.write_text uses CRLF on Windows; Git Bash hooks must keep LF endings.
+    with path.open("w", encoding="utf-8", newline="\n") as handle:
+        handle.write(HOOK_SCRIPT)
     path.chmod(0o755)
     return True
 
