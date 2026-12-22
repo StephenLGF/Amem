@@ -8,6 +8,7 @@ export PYTHONPATH="$REPO_ROOT${PYTHONPATH:+:$PYTHONPATH}"
 export AMEM_DAILY_MAX_PER_RUN="${AMEM_DAILY_MAX_PER_RUN:-10}"
 export AMEM_DISTILL_CHUNK_SIZE="${AMEM_DISTILL_CHUNK_SIZE:-12000}"
 export AMEM_DISTILL_MAX_CHUNKS="${AMEM_DISTILL_MAX_CHUNKS:-2}"
-export AMEM_LLM_TIMEOUT="${AMEM_LLM_TIMEOUT:-120}"
+# TB worker HTTP read timeout is 120s. Leave room to return the model error.
+export AMEM_LLM_TIMEOUT="${AMEM_LLM_TIMEOUT:-105}"
 cd "$REPO_ROOT"
 exec python3 -m amem.maintenance
