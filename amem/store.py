@@ -805,6 +805,9 @@ def _lexical_match_score(haystack: str, terms: list[str]) -> float:
     if not terms:
         return 0.0
     low = haystack.casefold()
+    numbers = [term for term in terms if term.isdigit() and len(term) >= 3]
+    if numbers and not any(re.search(r"(?<![0-9])" + n + r"(?![0-9])", low) for n in numbers):
+        return 0.0
     total = 0
     covered = 0
     longest = 0
@@ -813,6 +816,11 @@ def _lexical_match_score(haystack: str, terms: list[str]) -> float:
         if term in low:
             covered += len(term)
             longest = max(longest, len(term))
+            continue
+        # A numbered work item often separates the action and its object.
+        if (re.fullmatch(r"[一-鿿]{4}", term) and term[:2] in low and term[2:] in low
+                and numbers):
+            covered += len(term)
             continue
         size = _longest_common_substring(term, low)
         if size:
@@ -1008,6 +1016,13 @@ def _formal_search_rows(repo: Path, query: str, project: str, limit: int) -> lis
         return []
 
 
+def _answer_hits(hits):
+    """Avoid treating a restatement of a question as its answer."""
+    return [hit for hit in hits if not re.fullmatch(
+        r"(?:用户|提问者)(?:询问|提问|问到|想知道)[^。；]{0,200}(?:是否|怎么|如何|吗|[?？])[^。；]*(?:；[^。]*未见[^。]*证据)?[。]?",
+        hit.get("entry", ""))]
+
+
 def search_memory(
     *,
     query: str = "",
@@ -1049,8 +1064,10 @@ def search_memory(
 
         filters = dict(project=project, tags=wanted_tags, source_day=source_day, limit=limit)
         ranked_hits = search_ranked_index(repo, raw_query, **filters)
+        ranked_hits = _answer_hits(ranked_hits)
         if not ranked_hits:
             ranked_hits = search_ranked_local(repo, raw_query, **filters)
+            ranked_hits = _answer_hits(ranked_hits)
         if ranked_hits or source_day:
             return {"scope": norm_scope, "memory_repo": str(repo), "count": len(ranked_hits),
                     "entries": [{"kind": "fact", **item} for item in ranked_hits]}
@@ -1060,6 +1077,7 @@ def search_memory(
         from amem.index_service import search_indexed
 
         remote = search_indexed(repo, raw_query, project=project, tags=wanted_tags, limit=limit)
+        remote = _answer_hits(remote)
         if remote:
             return {"scope": norm_scope, "memory_repo": str(repo), "count": len(remote),
                     "entries": [{"kind": "fact", **item} for item in remote]}
@@ -1076,6 +1094,8 @@ def search_memory(
             item.update(extra)
         item["_score"] = score
         item["_rank_score"] = score + (_KIND_BOOST.get(kind, 0.0) if raw_query else 0.0)
+        if kind != "fact" and len(terms) >= 2 and raw_query.casefold() in entry.casefold():
+            item["_rank_score"] += 0.4
         item["_order"] = len(results)
         results.append(item)
 
@@ -1277,6 +1297,12 @@ def search_memory(
             indexed = _formal_search_rows(repo, raw_query, project, source_limit)
         for item in indexed:
             fields = dict(item)
+            if not _answer_hits([item]):
+                # Retain provenance in raw search, never as an answer citation.
+                if evidence_only_docs:
+                    continue
+                fields["score"] = 0.0
+                fields["question_only"] = True
             add("fact", fields.pop("source"), fields.pop("entry"), fields.pop("path"),
                 fields.pop("score"), fields)
 

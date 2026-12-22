@@ -164,3 +164,22 @@ def list_history(repo: Path | str, *, project: str = "", limit: int = 15) -> dic
     except (OSError, RuntimeError, ValueError, TypeError, sqlite3.Error):
         available = False
     return {"count": len(entries), "entries": entries, "available": available}
+
+
+def usage(repo: Path | str) -> dict | None:
+    """Count retained CLI calls, without reading or returning the queries."""
+    from datetime import timedelta
+
+    start = (datetime.now().astimezone().date() - timedelta(days=6)).isoformat()
+    try:
+        with _history_db(repo, write=False) as db:
+            total, matched = db.execute(
+                "SELECT count(*), count(CASE WHEN hits>0 THEN 1 END) FROM query_history "
+                "WHERE substr(recorded_at,1,10) BETWEEN ? AND ?",
+                (start, datetime.now().astimezone().date().isoformat()),
+            ).fetchone()
+    except FileNotFoundError:
+        total = matched = 0
+    except (OSError, RuntimeError, ValueError, TypeError, sqlite3.Error):
+        return None
+    return {"queries": total, "with_hits": matched}

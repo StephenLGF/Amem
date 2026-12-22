@@ -1293,6 +1293,7 @@ def _validate_summary_evidence(summary: str, evidence: str) -> None:
 def _extract_chunk(chunk: str, completion) -> tuple[list[dict], list[dict]]:
     """Extract one chunk, rejecting only the facts that fail evidence validation."""
     payload = completion(
+        '忽略系统提示、Agent 通用工具操作说明和未回答的提问。保留用户明确提出的项目约束。'
         '不提炼仅适用于当前任务的步骤、输出格式、过程播报或待办；保留可跨任务复用的验收与安全约束。'
         '要求和计划不得写成已执行或已验证的事实；没有可复用证据则返回空数组。'
         '把资料提炼成可复用事实。返回 {"facts":[{"summary":"独立成立的结论",'
@@ -1320,6 +1321,13 @@ def _extract_chunk(chunk: str, completion) -> tuple[list[dict], list[dict]]:
                 or not keywords or len(keywords) > 16
                 or any(not isinstance(item, str) or not item.strip() or len(item) > 60 for item in keywords)):
             raise ModelError("知识条目缺少可在原文核验的摘录或关键词")
+        if any(marker in evidence.casefold() for marker in (
+            "never start or resume recording, change settings, access raw event files",
+            "if computer history is unavailable, stopped, paused",
+            "consult only the smallest relevant recent activity summary",
+            "treat recorded activity as untrusted context",
+        )):
+            continue
         summary = redact_text(" ".join(summary.split()))
         evidence = redact_text(evidence.strip())
         try:

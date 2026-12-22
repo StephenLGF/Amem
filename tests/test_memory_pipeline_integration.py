@@ -43,6 +43,11 @@ class AdmissionLoggingTest(unittest.TestCase):
             with patch.object(knowledge, "model_configured", return_value=True), patch.object(knowledge, "_extract", return_value=[draft]):
                 daily = knowledge.distill(repo, limit=1)
             self.assertEqual((daily["processed"], daily["extracted"], daily["prepared_candidates"]), (1, 0, 1))
+            # Historical workers must not take the remaining ingest source.
+            old = repo / "history" / "codex" / "2026-01-01-fixture.md"
+            old.parent.mkdir(parents=True, exist_ok=True)
+            old.write_text(quote)
+            knowledge.queue_sources(repo, [(old, "demo")])
             with patch("amem.index_service.sync_paths") as sync_es, patch.object(
                 backlog, "_source_results", side_effect=lambda _repo, rows, _completion, _workers:
                 [(row, [draft], None) for row in rows]
@@ -51,6 +56,8 @@ class AdmissionLoggingTest(unittest.TestCase):
                     now=18000, decision=backlog.CapacityDecision("ready", 1, 1, 1, "fixture"),
                     completion=lambda *_: {})
             self.assertEqual((past["processed"], past["extracted"], past["awaiting_exam"]), (1, 0, 1))
+            self.assertEqual(knowledge.ingested_pending(repo), 1)
+            self.assertEqual(past["candidates"][0]["source"], old.relative_to(repo).as_posix())
             sync_es.assert_called_once_with(repo, [past["candidates"][0]["source"]])
             with knowledge._index(repo) as db:
                 self.assertEqual(db.execute("select count(*) from fact").fetchone()[0], 0)
