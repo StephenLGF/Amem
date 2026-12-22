@@ -6,7 +6,7 @@ import fcntl
 import json
 import os
 from contextlib import ExitStack
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from amem import backlog
@@ -88,7 +88,10 @@ def run(repo: Path, *, daily_since: date, today: date, use_tb: bool = False) -> 
     decision = backlog.CapacityDecision(
         "unknown", 0, 0, 0, "当天资料优先；按当天每轮上限处理后读取 TB 容量",
     )
-    historical_report = {"concurrency": 0, "retry_exhausted": 0, "retry_backoff": 0, "leased": 0}
+    historical_report = {
+        "concurrency": 0, "leased": 0,
+        **backlog.retry_status(repo, before=since, now=backlog.time.time()),
+    }
     try:
         with ExitStack() as stack:
             if (daily_pending or historical_pending) and not model_configured():
@@ -151,6 +154,8 @@ def run(repo: Path, *, daily_since: date, today: date, use_tb: bool = False) -> 
         "historical_daily_remaining": max(0, decision.daily_remaining - historical_claimed),
         "historical_retry_exhausted": historical_report.get("retry_exhausted", 0),
         "historical_retry_backoff": historical_report.get("retry_backoff", 0),
+        "historical_failure_queue_1": historical_report.get("failure_queue_1", 0),
+        "historical_failure_queue_2": historical_report.get("failure_queue_2", 0),
         "capacity_status": decision.status,
         "capacity_reason": decision.reason,
         "capacity_idle_slots": decision.idle_slots,
@@ -183,6 +188,20 @@ def run(repo: Path, *, daily_since: date, today: date, use_tb: bool = False) -> 
     return summary
 
 
+def _ingest_errors(result: dict) -> list[dict]:
+    errors = []
+    for item in result.get("errors", []):
+        if not isinstance(item, dict):
+            continue
+        error = {"source": redact_text(str(item.get("source", "")))[:200],
+                 "error": redact_text(str(item.get("error", "distill_failed")))[:500]}
+        for field in ("attempt", "discarded"):
+            if field in item:
+                error[field] = item[field]
+        errors.append(error)
+    return errors
+
+
 def run_ingest_only(repo: Path, *, limit: int, completion=None, use_tb=False) -> dict:
     pending = ingested_pending(repo)
     summary = {"scope": "ingest", "daily_pending": pending, "sources_processed": 0,
@@ -207,7 +226,40 @@ def run_ingest_only(repo: Path, *, limit: int, completion=None, use_tb=False) ->
             "sources_processed": result.get("processed", 0),
             "prepared_candidates": result.get("prepared_candidates", 0),
             "mode": result.get("mode", ""),
-            "errors": [{"error": "distill_failed"} for _ in result.get("errors", [])]}
+            "errors": _ingest_errors(result)}
+
+
+_HISTORY_SUMMARY_FIELDS = (
+    "historical_processed", "historical_pending", "historical_claimed",
+    "historical_budget", "historical_daily_used", "historical_retry_exhausted",
+    "historical_retry_backoff", "historical_failure_queue_1", "historical_failure_queue_2",
+    "capacity_status", "capacity_reason",
+)
+
+
+def run_scheduled(repo: Path, *, use_tb: bool = False) -> dict:
+    """优先提炼新 ingest；队列清空后，用 TB 空闲容量清理历史与任务。"""
+    summary = run_ingest_only(
+        repo, limit=backlog.load_config().daily_max_per_run, use_tb=use_tb,
+    )
+    if summary["daily_pending"]:
+        return summary
+
+    # before=明天可覆盖全部既有 history/和 tasks/，而非只清 AMEM_DAILY_SINCE 之前。
+    # backlog 的历史领取始终排除 sessions/inputs，新 ingest 仍走 staged 专用路径。
+    before_day = date.today() + timedelta(days=1)
+    before = before_day.isoformat()
+    if not maintenance_pending(repo, before)[1]:
+        return summary
+    history = run(repo, daily_since=before_day, today=date.today(), use_tb=use_tb)
+    summary["scope"] = "ingest+history"
+    summary["sources_processed"] += history["historical_processed"]
+    summary["prepared_candidates"] += history["prepared_candidates"]
+    summary["errors"].extend(history["errors"])
+    summary["daily_pending"] = ingested_pending(repo)
+    for field in _HISTORY_SUMMARY_FIELDS:
+        summary[field] = history[field]
+    return summary
 
 
 def run_scheduled_rechecks(repo: Path, *, enabled: bool = False, limit: int = 3,
@@ -221,7 +273,9 @@ def run_scheduled_rechecks(repo: Path, *, enabled: bool = False, limit: int = 3,
 
 
 def _scheduled_rechecks_enabled() -> bool:
-    return os.environ.get("AMEM_CANDIDATE_RECHECK", "0").strip().casefold() in {
+    return os.environ.get("AMEM_LEGACY_EXAM") == "1" and os.environ.get(
+        "AMEM_CANDIDATE_RECHECK", "0",
+    ).strip().casefold() in {
         "1", "true", "yes", "on",
     }
 
@@ -245,8 +299,9 @@ def main() -> None:
         except BlockingIOError:
             return
         repo = resolve_memory_repo()
-        summary = run_ingest_only(repo, limit=backlog.load_config().daily_max_per_run,
-                                  use_tb=os.environ.get("AMEM_DISTILL_BACKEND") == "tb")
+        summary = run_scheduled(
+            repo, use_tb=os.environ.get("AMEM_DISTILL_BACKEND") == "tb",
+        )
         if _scheduled_rechecks_enabled():
             rechecks = run_scheduled_rechecks(
                 repo, enabled=True, limit=_scheduled_recheck_limit(),

@@ -262,8 +262,8 @@ class ExamAcceptanceTest(unittest.TestCase):
             "ask", "蓝莓缓存如何清理？", "--keywords", "蓝莓 缓存清理",
             "--project", PROJECT, "--no-llm", "--json",
         )
-        self.assertEqual(prepared["knowledge_tier"], "prepared", prepared)
-        self.assertFalse(prepared["verified"])
+        self.assertTrue(any(item.get("quote") == EVIDENCE and not item.get("certified", item.get("verified", False))
+                            for item in prepared["evidence"]), prepared)
         self.assertEqual(self.rows("SELECT id FROM fact"), [])
 
         promoted = self.run_cli(
@@ -365,7 +365,7 @@ class ExamAcceptanceTest(unittest.TestCase):
         self.assertTrue(high_source.name.startswith("high-"))
         self.assertEqual(inferred["stage"], "prepared", inferred)
         self.assertFalse(inferred["formal_written"])
-        self.assertTrue(inferred["exam_required"])
+        self.assertFalse(inferred["exam_required"])
         self.assertTrue(any(
             str(item.get("source", "")).startswith("daily/") for item in high_query["evidence"]
         ), high_query)

@@ -11,7 +11,6 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
-from amem import autosync
 from amem.feishu import sync_feishu_chats
 
 
@@ -256,90 +255,6 @@ class FeishuSyncTest(unittest.TestCase):
         self.assertEqual(res["daily_updates"], [])
         self.assertFalse((self.repo / "inbox").exists())
         self.assertIn("OldWiki123", (self.repo / "docs" / "INDEX.md").read_text(encoding="utf-8"))
-
-    def test_autosync_records_feishu_summary_and_isolates_errors(self) -> None:
-        fake_history_result = {
-            "counts": {"codex": 1, "antigravity": 0},
-            "tb_transcripts": 0,
-            "days_updated": ["2026-12-11"],
-            "queued_for_extraction": 0,
-        }
-        chats = [{"chat_id": "oc_demo", "name": "示例项目交付群", "chat_status": "normal"}]
-        msgs = {
-            "oc_demo": [
-                {
-                    "message_id": "om_auto_1",
-                    "create_time": "2026-12-11 10:15",
-                    "msg_type": "text",
-                    "deleted": False,
-                    "sender": {"id": "ou_other", "name": "张同学"},
-                    "mentions": [{"id": "ou_me", "name": "示例用户"}],
-                    "content": "@示例用户 评审文档 https://example.feishu.cn/docx/AutoSyncDoc1",
-                }
-            ]
-        }
-        runner = self._make_runner(chats, msgs)
-        state_file = self.root / "Library" / "Application Support" / "amem" / "archive-sync.json"
-
-        env = {"HOME": str(self.root), "AMEM_LLM_AUTO": "0", "AMEM_FEISHU_SYNC": "1"}
-        with patch.dict(os.environ, env, clear=False), patch(
-            "amem.autosync.sync_history", return_value=fake_history_result
-        ):
-            # 1) Feishu sync succeeds -> concise summary written to archive-sync.json
-            with patch(
-                "amem.feishu.sync_feishu_chats",
-                side_effect=lambda: sync_feishu_chats(
-                    since="7d",
-                    memory_repo=self.repo,
-                    state_path=self.state,
-                    config_path=self.config,
-                    runner=runner,
-                    now=self.now,
-                ),
-            ) as mock_feishu, contextlib.redirect_stdout(io.StringIO()):
-                autosync.main()
-                mock_feishu.assert_called_once_with()
-
-            summary_ok = json.loads(state_file.read_text(encoding="utf-8"))
-            self.assertEqual(summary_ok["sources"], {"codex": 1, "antigravity": 0})
-            self.assertEqual(
-                summary_ok["feishu_sync"],
-                {
-                    "status": "success",
-                    "chats_scanned": 1,
-                    "messages_scanned": 1,
-                    "signals_matched": 1,
-                    "docs_added_count": 1,
-                    "errors_count": 0,
-                },
-            )
-
-            # 2) Feishu sync raises auth/network error -> isolated in summary["feishu_sync"], archive-sync.json still written
-            with patch(
-                "amem.feishu.sync_feishu_chats",
-                side_effect=RuntimeError("lark-cli user 身份不可用"),
-            ) as mock_feishu_err, contextlib.redirect_stdout(io.StringIO()):
-                autosync.main()
-                mock_feishu_err.assert_called_once_with()
-
-            summary_err = json.loads(state_file.read_text(encoding="utf-8"))
-            self.assertEqual(summary_err["sources"], {"codex": 1, "antigravity": 0})
-            self.assertEqual(
-                summary_err["feishu_sync"],
-                {"status": "failed", "errors_count": 0, "error": "feishu_sync_failed"},
-            )
-            self.assertNotIn("身份不可用", state_file.read_text(encoding="utf-8"))
-
-        # 3) AMEM_FEISHU_SYNC=0 skips Feishu sync
-        with patch.dict(
-            os.environ, {**env, "AMEM_FEISHU_SYNC": "0"}, clear=False
-        ), patch("amem.autosync.sync_history", return_value=fake_history_result), patch(
-            "amem.feishu.sync_feishu_chats"
-        ) as mock_feishu_skip, contextlib.redirect_stdout(io.StringIO()):
-            autosync.main()
-            mock_feishu_skip.assert_not_called()
-            summary_skip = json.loads(state_file.read_text(encoding="utf-8"))
-            self.assertNotIn("feishu_sync", summary_skip)
 
 
 if __name__ == "__main__":

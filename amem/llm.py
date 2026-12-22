@@ -65,6 +65,18 @@ def _validate_base(base: str) -> None:
         raise ModelError("模型地址须为 HTTPS 或本机 HTTP，且不含凭据")
 
 
+def _model_timeout() -> int:
+    """Separate the HTTP wait from TB's whole-task timeout; keep two retries affordable."""
+    raw = os.environ.get("AMEM_LLM_TIMEOUT")
+    if raw is None:
+        return 60
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return 60
+    return max(30, min(120, value))
+
+
 def complete_json(instruction: str, data: object) -> dict:
     base, model, key = _model_settings()
     if not base or not model:
@@ -88,7 +100,7 @@ def complete_json(instruction: str, data: object) -> dict:
     }, ensure_ascii=False).encode("utf-8")
     request = Request(base + "/chat/completions", data=body, headers=headers, method="POST")
     try:
-        with build_opener(_NoRedirect()).open(request, timeout=60) as response:
+        with build_opener(_NoRedirect()).open(request, timeout=_model_timeout()) as response:
             payload = json.loads(response.read(2_000_000))
         answer = payload["choices"][0]["message"]["content"].strip()
         if answer.startswith("```") and answer.endswith("```"):

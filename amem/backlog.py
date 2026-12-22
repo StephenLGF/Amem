@@ -11,7 +11,7 @@ from datetime import date, datetime
 from pathlib import Path
 
 from amem.candidate_stage import stage_extracted
-from amem.knowledge import _index, _source_results
+from amem.knowledge import _clear_failure_queues, _index, _record_source_failure, _source_results
 from amem.llm import ModelError
 from amem.redact import redact_text
 
@@ -262,24 +262,45 @@ def history_budget(repo: Path, day: date | str, *, config: BacklogConfig | None 
     )
 
 
+def retry_status(repo: Path, *, before: str, config: BacklogConfig | None = None,
+                 now: float | None = None) -> dict[str, int]:
+    """失败队列与已丢弃数量，即使没有 pending 历史也用于维护摘要。"""
+    config = config or load_config()
+    now = time.time() if now is None else now
+    with _index(repo) as db:
+        db.executescript(_STATE_SQL)
+        return _retry_counts(db, before, config, now)
+
+
 def _retry_counts(db: sqlite3.Connection, before: str, config: BacklogConfig, now: float) -> dict[str, int]:
+    # sessions/inputs 只能由 staged ingest 专用路径处理，不计入历史重试。
+    not_ingest = "AND NOT (s.path GLOB 'sessions/inputs/*.md' AND s.path NOT GLOB 'sessions/inputs/*/*')"
     exhausted = db.execute(
-        "SELECT COUNT(*) FROM source WHERE state='pending' AND source_day<? AND attempts>=?",
+        f"""SELECT COUNT(*) FROM source AS s
+            WHERE s.source_day<? AND (s.state='failed' OR (s.state='pending' AND s.attempts>=?)) {not_ingest}""",
         (before, config.max_attempts),
     ).fetchone()[0]
     backing_off = db.execute(
-        """SELECT COUNT(*) FROM source AS s JOIN backlog_retry AS r
+        f"""SELECT COUNT(*) FROM source AS s JOIN backlog_retry AS r
            ON r.path=s.path AND r.fingerprint=s.fingerprint
-           WHERE s.state='pending' AND s.source_day<? AND s.attempts<? AND r.retry_after>?""",
+           WHERE s.state='pending' AND s.source_day<? AND s.attempts<? AND r.retry_after>? {not_ingest}""",
         (before, config.max_attempts, now),
     ).fetchone()[0]
     leased = db.execute(
-        """SELECT COUNT(*) FROM source AS s JOIN backlog_claim AS c
+        f"""SELECT COUNT(*) FROM source AS s JOIN backlog_claim AS c
            ON c.path=s.path AND c.fingerprint=s.fingerprint
-           WHERE s.state='pending' AND s.source_day<? AND s.attempts<? AND c.claimed_at>?""",
+           WHERE s.state='pending' AND s.source_day<? AND s.attempts<? AND c.claimed_at>? {not_ingest}""",
         (before, config.max_attempts, now - max(3600, config.backoff_seconds * 4)),
     ).fetchone()[0]
-    return {"retry_exhausted": exhausted, "retry_backoff": backing_off, "leased": leased}
+    queue_counts = []
+    for table in ("failure_queue_1", "failure_queue_2"):
+        queue_counts.append(db.execute(
+            f"""SELECT COUNT(*) FROM {table} AS q JOIN source AS s ON s.path=q.path AND s.fingerprint=q.fingerprint
+                WHERE s.state='pending' AND s.source_day<? {not_ingest}""",
+            (before,),
+        ).fetchone()[0])
+    return {"retry_exhausted": exhausted, "retry_backoff": backing_off, "leased": leased,
+            "failure_queue_1": queue_counts[0], "failure_queue_2": queue_counts[1]}
 
 
 def _claim(repo: Path, before: str, day: str, decision: CapacityDecision,
@@ -297,9 +318,12 @@ def _claim(repo: Path, before: str, day: str, decision: CapacityDecision,
                    LEFT JOIN backlog_retry AS r ON r.path=s.path AND r.fingerprint=s.fingerprint
                    LEFT JOIN backlog_claim AS c ON c.path=s.path AND c.fingerprint=s.fingerprint
                    WHERE s.state='pending' AND s.source_day<? AND s.attempts<?
+                     AND NOT (s.path GLOB 'sessions/inputs/*.md' AND s.path NOT GLOB 'sessions/inputs/*/*')
                      AND (r.path IS NULL OR r.retry_after<=?)
                      AND (c.path IS NULL OR c.claimed_at<=?)
-                   ORDER BY s.attempts,s.rowid ASC LIMIT ?""",
+                   ORDER BY CASE WHEN EXISTS(SELECT 1 FROM failure_queue_1 q WHERE q.path=s.path AND q.fingerprint=s.fingerprint) THEN 0
+                                  WHEN EXISTS(SELECT 1 FROM failure_queue_2 q WHERE q.path=s.path AND q.fingerprint=s.fingerprint) THEN 1
+                                  ELSE 2 END,s.rowid ASC LIMIT ?""",
                 (before, config.max_attempts, now, lease_started_before, limit),
             ).fetchall()
             for row in rows:
@@ -344,6 +368,7 @@ def distill_history(repo: Path, *, before: str, day: date | str, decision: Capac
     rows, daily_used, _ = _claim(repo, before, day, decision, config, now)
     from amem.knowledge import _is_working_material, _publish_mode
     awaiting_exam = skipped = 0
+    indexed_paths: set[str] = set()
     from amem.pipeline_log import record_event
     workers = min(len(rows), decision.concurrency, concurrency or decision.concurrency)
     for row, facts, error in _source_results(repo, rows, completion, max(1, workers)):
@@ -397,12 +422,14 @@ def distill_history(repo: Path, *, before: str, day: date | str, decision: Capac
                     staged = [fact for fact in facts if stage_extracted(db, row, fact)]
                     db.execute("UPDATE source SET state=? WHERE path=?",
                                ("awaiting_exam" if staged else "skipped", row["path"]))
+                _clear_failure_queues(db, row["path"])
                 db.execute("DELETE FROM backlog_retry WHERE path=? AND fingerprint=?", claim[:2])
                 db.execute(release_claim, claim)
             record_event(repo, "distill", **log_fields, outcome="staged" if staged else "no_fact", count=len(staged))
             if staged:
                 record_event(repo, "prepare", **log_fields, outcome="staged", count=len(staged))
                 awaiting_exam += 1
+                indexed_paths.add(row["path"])
                 details.extend({"source": row["path"], "project": row["project"], **fact}
                                for fact in staged)
             else:
@@ -418,11 +445,7 @@ def distill_history(repo: Path, *, before: str, day: date | str, decision: Capac
                 if (current and current["fingerprint"] == row["fingerprint"]
                         and current["state"] == "pending"
                         and not db.execute("SELECT 1 FROM fact WHERE path=? LIMIT 1", (row["path"],)).fetchone()):
-                    attempts = current["attempts"] + 1
-                    db.execute(
-                        "UPDATE source SET attempts=? WHERE path=? AND fingerprint=?",
-                        (attempts, row["path"], row["fingerprint"]),
-                    )
+                    _record_source_failure(db, row, exc)
                     db.execute(
                         """INSERT INTO backlog_retry(path,fingerprint,retry_after,last_error)
                            VALUES(?,?,?,?) ON CONFLICT(path) DO UPDATE SET
@@ -437,7 +460,14 @@ def distill_history(repo: Path, *, before: str, day: date | str, decision: Capac
 
     with _index(repo) as db:
         counts = _retry_counts(db, before, config, now)
+    es_status = {}
+    if indexed_paths:
+        from amem.index_service import sync_paths
+        try:
+            sync_paths(repo, sorted(indexed_paths))
+        except (RuntimeError, OSError, ValueError, sqlite3.Error):
+            es_status["es_sync_warning"] = "增量 ES 写入未完成；可使用 amem index sync 重试"
     return {"mode": "llm", "extracted": 0, "awaiting_exam": awaiting_exam, "skipped": skipped,
             "processed": awaiting_exam + skipped, "facts": [], "candidates": details, "errors": errors,
             "claimed": len(rows), "daily_used": daily_used,
-            "concurrency": max(1, workers) if rows else 0, **counts}
+            "concurrency": max(1, workers) if rows else 0, **counts, **es_status}

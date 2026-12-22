@@ -145,7 +145,7 @@ def stage_submission(repo: Path, normalized: dict) -> dict:
         record_event(repo, "prepare", agent=data.get("agent", ""), project=project, source=identity,
                      backend="manual", outcome="staged", count=1)
     return {"stage": "prepared", "candidate_id": candidate_id, "submission_kind": kind,
-            "submitted_key": key, "evidence": evidence, "exam_required": True,
+            "submitted_key": key, "evidence": evidence, "exam_required": False,
             "formal_written": False, "candidate_status": current, "candidate_inserted": bool(added)}
 
 

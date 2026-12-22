@@ -184,7 +184,7 @@ def record_write_for_path(path: Path | str, via: str = "amem") -> None:
 
 
 def _repo_write_lock(repo: Path):
-    """跨进程串行化基线写入（autosync / hook / 手工命令可能并发）。"""
+    """跨进程串行化基线写入（hook / 手工命令可能并发）。"""
     handle = open(repo / ".amem" / "lock.lock", "a+", encoding="utf-8")  # noqa: SIM115
     try:
         import fcntl

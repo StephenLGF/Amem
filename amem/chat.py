@@ -47,7 +47,7 @@ def _render(result: dict, output: TextIO) -> None:
 
 def converse(*, repo: Path, project: str, limit: int, stream: TextIO, output: TextIO,
              interactive: bool = False, json_output: bool = False, use_model: bool = True,
-             prefer_local_daily: bool = True, code_repo: str = "", document: str = "") -> None:
+             prefer_local_daily: bool = False, code_repo: str = "", document: str = "") -> None:
     turns: deque[dict[str, str]] = deque(maxlen=6)
     if interactive and not json_output:
         print("amem 对话 · " + HELP, file=output)
@@ -83,7 +83,7 @@ def converse(*, repo: Path, project: str, limit: int, stream: TextIO, output: Te
 
 
 def main(argv: list[str]) -> int:
-    parser = argparse.ArgumentParser(prog="amem chat", description="连续查询记忆；可在缺证时只读指定代码或需求/设计资料，不自动入库")
+    parser = argparse.ArgumentParser(prog="amem chat", description="连续查询记忆，默认使用已配置模型（含日报）；可在缺证时只读指定代码或需求/设计资料，不自动入库")
     parser.add_argument("--memory-repo")
     parser.add_argument("--project", default="", help="限定查询项目")
     parser.add_argument("--limit", type=int, default=8, help="每轮最多使用的证据数")
@@ -92,7 +92,7 @@ def main(argv: list[str]) -> int:
     source.add_argument("--repo", default="", help="库内缺证时只读本地 Git 根目录中的代码")
     source.add_argument("--doc", default="", help="库内缺证时只读指定的一篇需求或设计文档")
     model = parser.add_mutually_exclusive_group()
-    model.add_argument("--llm", action="store_true", help="由已配置模型检索并整理已入库资料，包括日报")
+    model.add_argument("--llm", action="store_true", help=argparse.SUPPRESS)
     model.add_argument("--no-llm", action="store_true", help="只做本地检索和摘要")
     args = parser.parse_args(argv)
     if not 1 <= args.limit <= 30:
@@ -100,7 +100,7 @@ def main(argv: list[str]) -> int:
     try:
         converse(repo=resolve_memory_repo(args.memory_repo), project=args.project, limit=args.limit,
                  stream=sys.stdin, output=sys.stdout, interactive=sys.stdin.isatty(), json_output=args.json,
-                 use_model=not args.no_llm, prefer_local_daily=not args.llm,
+                 use_model=not args.no_llm,
                  code_repo=args.repo, document=args.doc)
     except KeyboardInterrupt:
         return 130

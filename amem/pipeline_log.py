@@ -103,6 +103,18 @@ def _observations(repo, kind):
         return
 
 
+def ingest_agent_map(repo):
+    """Match successful local ingest receipts to later stages by hashed path."""
+    mapping = {}
+    for _, row in _observations(repo, "ingest"):
+        source_id = row.get("source_id")
+        agent = _choice(row.get("agent"), AGENTS)
+        if (isinstance(source_id, str) and re.fullmatch(r"[0-9a-f]{64}", source_id)
+                and agent != "unknown" and row.get("outcome") in ("pending", "no_new") ):
+            mapping[source_id] = agent
+    return mapping
+
+
 def _queue(repo):
     try:
         p = _folder(repo) / "knowledge.sqlite3"

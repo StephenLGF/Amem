@@ -155,7 +155,7 @@ class KnowledgeTest(unittest.TestCase):
                 "amem.knowledge.complete_json", side_effect=complete
             ) as calls:
                 converse(repo=self.repo, project="", limit=8, stream=StringIO("昨天做了什么\n"),
-                         output=output, json_output=True, prefer_local_daily=False)
+                         output=output, json_output=True)
             with patch("amem.knowledge.model_configured", return_value=True), patch(
                 "amem.knowledge.complete_json", side_effect=ModelError("请求超时")
             ):
@@ -173,7 +173,7 @@ class KnowledgeTest(unittest.TestCase):
             self.assertNotIn("仅用于归档的原文", evidence)
         self.assertEqual(missing["answer"], "2026-12-09 的日报暂无可用记录。")
 
-    def test_default_chat_summarizes_daily_and_mcp_stays_local(self):
+    def test_no_llm_chat_summarizes_daily_and_mcp_stays_local(self):
         daily = self.repo / "daily"
         daily.mkdir()
         (daily / "2026-12-10.md").write_text(
@@ -188,7 +188,7 @@ class KnowledgeTest(unittest.TestCase):
         )
         output = StringIO()
         with patch("amem.knowledge.model_configured") as configured:
-            converse(repo=self.repo, project="", limit=8, stream=StringIO("2026-12-10 做了什么\n"), output=output)
+            converse(repo=self.repo, project="", limit=8, stream=StringIO("2026-12-10 做了什么\n"), output=output, use_model=False)
             reply = handle_message({"id": 1, "method": "tools/call", "params": {
                 "name": "memory_query", "arguments": {"query": "2026-12-10 做了什么"},
             }}, self.repo)
