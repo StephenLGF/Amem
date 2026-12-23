@@ -42,6 +42,9 @@ CREATE TABLE IF NOT EXISTS distill_completion (
 CREATE TABLE IF NOT EXISTS maintenance_history (
     day TEXT PRIMARY KEY
 );
+CREATE TABLE IF NOT EXISTS retry_cooldown (
+    path TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, retry_after REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS failure_queue_1 (
     path TEXT PRIMARY KEY, fingerprint TEXT NOT NULL,
     error TEXT NOT NULL DEFAULT '', queued_at TEXT NOT NULL
@@ -180,6 +183,9 @@ def _record_source_failure(db: sqlite3.Connection, row: sqlite3.Row, error: Base
         "UPDATE source SET attempts=?,state=? WHERE path=? AND fingerprint=?",
         (attempts, state, row["path"], row["fingerprint"]),
     )
+    if state == "failed":
+        db.execute("INSERT OR REPLACE INTO retry_cooldown VALUES(?,?,?)",
+                   (row["path"], row["fingerprint"], datetime.now().timestamp() + 86400))
     if state == "pending":
         table = _FAILURE_QUEUE_TABLES[attempts - 1]
         db.execute(
@@ -538,7 +544,9 @@ def _configured_chunk_size() -> int:
     return _positive_environment_int(_CHUNK_SIZE_ENV, CHUNK_SIZE)
 
 
-def _configured_chunk_budget() -> int:
+def _configured_chunk_budget() -> int | None:
+    if os.environ.get(_CHUNKS_PER_ROUND_ENV) == "-1":
+        return None
     return _positive_environment_int(_CHUNKS_PER_ROUND_ENV, CHUNKS_PER_ROUND)
 
 

@@ -205,7 +205,7 @@ def _ingest_errors(result: dict) -> list[dict]:
     return errors
 
 
-def run_ingest_only(repo: Path, *, limit: int, completion=None, use_tb=False) -> dict:
+def run_ingest_only(repo: Path, *, limit: int | None, completion=None, use_tb=False) -> dict:
     pending = ingested_pending(repo)
     summary = {"scope": "ingest", "daily_pending": pending, "sources_processed": 0,
                "prepared_candidates": 0, "distill_backend": "tb" if use_tb else "model",
@@ -232,36 +232,89 @@ def run_ingest_only(repo: Path, *, limit: int, completion=None, use_tb=False) ->
             "errors": _ingest_errors(result)}
 
 
-_HISTORY_SUMMARY_FIELDS = (
-    "historical_processed", "historical_pending", "historical_claimed",
-    "historical_budget", "historical_daily_used", "historical_daily_remaining", "historical_retry_exhausted",
-    "historical_retry_backoff", "historical_failure_queue_1", "historical_failure_queue_2",
-    "capacity_status", "capacity_reason",
-)
+def _resume_failed(repo: Path) -> None:
+    """Retry the last failure lane after cooldown, retaining partial checkpoints."""
+    from amem.knowledge import _index
+
+    if not (repo / ".amem" / "knowledge.sqlite3").is_file():
+        return
+    with _index(repo) as db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("""INSERT OR IGNORE INTO retry_cooldown(path, fingerprint, retry_after)
+                      SELECT path, fingerprint, 0 FROM source WHERE state='failed'""")
+        db.execute("""UPDATE source SET state='pending', attempts=2
+                      WHERE state='failed' AND EXISTS (
+                        SELECT 1 FROM retry_cooldown r WHERE r.path=source.path
+                        AND r.fingerprint=source.fingerprint AND r.retry_after<=?)""",
+                   (backlog.time.time(),))
+        db.execute("""INSERT OR IGNORE INTO failure_queue_2(path,fingerprint,queued_at)
+                      SELECT path,fingerprint,CURRENT_TIMESTAMP FROM source
+                      WHERE state='pending' AND attempts=2""")
+        db.execute("""DELETE FROM retry_cooldown WHERE NOT EXISTS (
+                      SELECT 1 FROM source s WHERE s.path=retry_cooldown.path
+                      AND s.fingerprint=retry_cooldown.fingerprint AND s.state='failed')""")
 
 
 def run_scheduled(repo: Path, *, use_tb: bool = False) -> dict:
-    """优先提炼新 ingest；队列清空后，用 TB 空闲容量清理历史与任务。"""
-    summary = run_ingest_only(
-        repo, limit=backlog.load_config().daily_max_per_run, use_tb=use_tb,
-    )
-    if summary["daily_pending"]:
+    """Drain eligible batches, rechecking new inputs and TB capacity between claims."""
+    # A failed source cannot monopolize an otherwise unlimited pass.
+    retry_cutoff = backlog.time.time()
+    _resume_failed(repo)
+    summary = run_ingest_only(repo, limit=None, use_tb=use_tb)
+    if summary["daily_pending"] and not summary["errors"]:
+        # Partial input checkpoints stay ahead of history.
         return summary
-
-    # before=明天可覆盖全部既有 history/和 tasks/，而非只清 AMEM_DAILY_SINCE 之前。
-    # backlog 的历史领取始终排除 sessions/inputs，新 ingest 仍走 staged 专用路径。
-    before_day = date.today() + timedelta(days=1)
-    before = before_day.isoformat()
-    if not maintenance_pending(repo, before)[1]:
+    if summary.get("mode") == "fallback":
         return summary
-    history = run(repo, daily_since=before_day, today=date.today(), use_tb=use_tb)
-    summary["scope"] = "ingest+history"
-    summary["sources_processed"] += history["historical_processed"]
-    summary["prepared_candidates"] += history["prepared_candidates"]
-    summary["errors"].extend(history["errors"])
+    before = date.today() + timedelta(days=1)
+    if not maintenance_pending(repo, before.isoformat())[1]:
+        return summary
+    isolate_evaluation_sources(repo)
+    summary.update(scope="ingest+history", historical_claimed=0, historical_processed=0)
+    with ExitStack() as stack:
+        completion = None
+        while True:
+            today = date.today()
+            before = (today + timedelta(days=1)).isoformat()
+            decision = backlog.history_budget(repo, today)
+            summary.update(capacity_status=decision.status, capacity_reason=decision.reason,
+                           historical_budget=decision.budget, historical_daily_used=decision.daily_used)
+            if not decision.budget:
+                break
+            if not model_configured():
+                summary["errors"].append({"error": "model_not_configured"})
+                break
+            if use_tb and completion is None:
+                completion = stack.enter_context(tb_completion_pool(decision.concurrency))
+            result = backlog.distill_history(repo, before=before, day=today, decision=decision,
+                                             completion=completion, concurrency=decision.concurrency,
+                                             retry_cutoff=retry_cutoff)
+            summary["historical_daily_used"] = result["daily_used"]
+            summary["historical_claimed"] += result["claimed"]
+            summary["historical_processed"] += result["processed"]
+            summary["sources_processed"] += result["processed"]
+            summary["prepared_candidates"] += len(result["candidates"])
+            summary["errors"].extend(_ingest_errors(result))
+            if result.get("es_sync_warning"):
+                summary["es_sync_warning"] = result["es_sync_warning"]
+            if not result["claimed"]:
+                break
+            if ingested_pending(repo) > summary["daily_pending"]:
+                # Release the historical worker pool before handling fresh inputs.
+                stack.close()
+                completion = None
+                fresh = run_ingest_only(repo, limit=None, use_tb=use_tb)
+                summary["daily_pending"] = fresh["daily_pending"]
+                summary["sources_processed"] += fresh["sources_processed"]
+                summary["prepared_candidates"] += fresh["prepared_candidates"]
+                summary["errors"].extend(fresh["errors"])
+            if not result["processed"] and not result["errors"]:
+                break
     summary["daily_pending"] = ingested_pending(repo)
-    for field in _HISTORY_SUMMARY_FIELDS:
-        summary[field] = history[field]
+    summary["historical_pending"] = max(0, maintenance_pending(repo, before)[1] - summary["daily_pending"])
+    counts = backlog.retry_status(repo, before=before)
+    for key in ("retry_exhausted", "retry_backoff", "failure_queue_1", "failure_queue_2"):
+        summary["historical_" + key] = counts[key]
     return summary
 
 

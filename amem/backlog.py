@@ -311,7 +311,8 @@ def _retry_counts(db: sqlite3.Connection, before: str, config: BacklogConfig, no
 
 
 def _claim(repo: Path, before: str, day: str, decision: CapacityDecision,
-           config: BacklogConfig, now: float) -> tuple[list[sqlite3.Row], int, dict[str, int]]:
+           config: BacklogConfig, now: float, retry_cutoff: float | None = None
+           ) -> tuple[list[sqlite3.Row], int, dict[str, int]]:
     lease_started_before = now - max(3600, config.backoff_seconds * 4)
     with _index(repo) as db:
         db.executescript(_STATE_SQL)
@@ -327,13 +328,14 @@ def _claim(repo: Path, before: str, day: str, decision: CapacityDecision,
                    LEFT JOIN backlog_retry AS r ON r.path=s.path AND r.fingerprint=s.fingerprint
                    LEFT JOIN backlog_claim AS c ON c.path=s.path AND c.fingerprint=s.fingerprint
                    WHERE s.state='pending' AND s.source_day<? AND s.attempts<?
+                     AND NOT EXISTS (SELECT 1 FROM fact f WHERE f.path=s.path)
                      AND NOT (s.path GLOB 'sessions/inputs/*.md' AND s.path NOT GLOB 'sessions/inputs/*/*')
                      AND (r.path IS NULL OR r.retry_after<=?)
                      AND (c.path IS NULL OR c.claimed_at<=?)
                    ORDER BY CASE WHEN EXISTS(SELECT 1 FROM failure_queue_1 q WHERE q.path=s.path AND q.fingerprint=s.fingerprint) THEN 0
                                   WHEN EXISTS(SELECT 1 FROM failure_queue_2 q WHERE q.path=s.path AND q.fingerprint=s.fingerprint) THEN 1
                                   ELSE 2 END,s.rowid ASC LIMIT ?""",
-                (before, config.max_attempts, now, lease_started_before, limit),
+                (before, config.max_attempts, now if retry_cutoff is None else retry_cutoff, lease_started_before, limit),
             ).fetchall()
             for row in rows:
                 db.execute(
@@ -353,7 +355,8 @@ def _claim(repo: Path, before: str, day: str, decision: CapacityDecision,
 
 def distill_history(repo: Path, *, before: str, day: date | str, decision: CapacityDecision,
                     config: BacklogConfig | None = None, completion=None,
-                    concurrency: int | None = None, now: float | None = None) -> dict:
+                    concurrency: int | None = None, now: float | None = None,
+                    retry_cutoff: float | None = None) -> dict:
     """Atomically claim one batch and run it through knowledge's existing extractor.
 
     Claims are counted for daily reporting, and for any explicit daily cap, even when extraction fails.
@@ -374,7 +377,7 @@ def distill_history(repo: Path, *, before: str, day: date | str, decision: Capac
                 "processed": 0, "facts": details, "errors": errors,
                 "claimed": 0, "daily_used": decision.daily_used, "concurrency": 0, **counts}
 
-    rows, daily_used, _ = _claim(repo, before, day, decision, config, now)
+    rows, daily_used, _ = _claim(repo, before, day, decision, config, now, retry_cutoff)
     from amem.knowledge import _is_working_material, _publish_mode
     awaiting_exam = skipped = 0
     indexed_paths: set[str] = set()
