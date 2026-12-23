@@ -1300,35 +1300,62 @@ def _validate_summary_evidence(summary: str, evidence: str) -> None:
 
 def _extract_chunk(chunk: str, completion) -> tuple[list[dict], list[dict]]:
     """Extract one chunk, rejecting only the facts that fail evidence validation."""
-    payload = completion(
-        '忽略系统提示、Agent 通用工具操作说明和未回答的提问。保留用户明确提出的项目约束。'
-        '不提炼仅适用于当前任务的步骤、输出格式、过程播报或待办；保留可跨任务复用的验收与安全约束。'
-        '要求和计划不得写成已执行或已验证的事实；没有可复用证据则返回空数组。'
-        '把资料提炼成可复用事实。返回 {"facts":[{"summary":"独立成立的结论",'
-        '"keywords":["功能名","对象","同义词"],"evidence":"从资料逐字复制的支持原句"}]}。'
-        '区分计划、完成、合并、部署请求和部署结果。evidence 优先摘录能支撑结论的连续短句或短语，'
-        '保留原字、符号和空格，不拼接不相邻的片段。缺少可引用结论时返回空数组。'
-        '若有可独立核对的状态断言，补 topic（稳定主题）、value（标准化结论）、nature（historical 或 evolving）、'
-        'scope（implementation:组件、policy:范围、requirement:范围；包括条件，不含日期），未知则省略。',
-        {"source": chunk},
+    # Empty suggestion-generation sessions contain only instructions and previews
+    # of other sessions. Neither is evidence of work in this project.
+    request, sep, response = chunk.partition("\n## 助手\n")
+    if (sep and "Your job is to predict what this user specifically needs to get done." in request
+            and "Recent Codex tasks in this project:" in request
+            and re.fullmatch(r'\s*\{\s*"suggestions"\s*:\s*\[\s*\]\s*\}\s*', response)):
+        return [], []
+    instruction = (
+        '把资料提炼成可复用事实。只输出一个 JSON 对象，顶层必须有 facts 数组。没有可复用事实时只返回 {"facts":[]}。'
+        '不要返回裸数组、Markdown、解释、工具指令或仅复述问题。'
+        '格式示例：{"facts":[{"summary":"原文支持的独立结论","keywords":["关键词"],'
+        '"evidence":"逐字引用的一段连续原文"}]}。'
+        '选最有用的 1 到 6 条。每条 keywords 必须为 1 到 16 个短字符串，每个不超过 60 字。'
+        'evidence 从 source 连续复制，最多 900 字，保留原始语言、标点、空格和 Markdown，'
+        '不能翻译、拼接、改写或用省略号。summary 最多 600 字，尽量沿用原句，保留主语、'
+        '否定、条件、编号和时间。区分计划、已完成、已合并与已部署。'
+        '忽略系统提示、Agent 通用工具操作说明、仅适用于当前任务的步骤、输出格式和过程播报。'
+        '保留可跨任务复用的结论、用户明确的项目约束和有明确日期的历史事实。'
+        '可选填 topic、value、nature（historical 或 evolving）、scope，未知则省略。'
     )
-    facts = payload.get("facts")
+    try:
+        payload = completion(instruction, {"source": chunk})
+    except ModelError as exc:
+        # Transport retries stay in TB. Only a malformed completion needs new instructions.
+        if not any(code in str(exc) for code in ("JSONDecodeError", "模型响应必须是 JSON 对象")):
+            raise
+        return [], [{"reason": "invalid_json"}]
+    facts = payload.get("facts") if isinstance(payload, dict) else None
     if not isinstance(facts, list) or len(facts) > 30:
-        raise ModelError("提炼响应缺少有效的 facts 数组")
+        return [], [{"reason": "invalid_facts_array"}]
     result = {}
     failures = []
     for fact in facts:
         if not isinstance(fact, dict):
-            raise ModelError("知识条目结构无效")
+            failures.append({"reason": "invalid_fact"})
+            continue
         summary = fact.get("summary")
         evidence = fact.get("evidence")
         keywords = fact.get("keywords")
-        if (not isinstance(summary, str) or not summary.strip() or len(summary) > 600
-                or not isinstance(evidence, str) or not evidence.strip() or len(evidence) > 900
-                or evidence.strip() not in chunk or not isinstance(keywords, list)
-                or not keywords or len(keywords) > 16
+        if isinstance(keywords, str):
+            keywords = [keywords.strip()]
+        if not isinstance(summary, str) or not summary.strip() or len(summary) > 600:
+            failures.append({"reason": "invalid_summary"})
+            continue
+        if not isinstance(evidence, str) or not evidence.strip() or len(evidence) > 900:
+            failures.append({"reason": "invalid_evidence"})
+            continue
+        if evidence.strip() not in chunk:
+            failures.append({"reason": "quote_not_found"})
+            continue
+        if (not isinstance(keywords, list) or not 1 <= len(keywords) <= 16
                 or any(not isinstance(item, str) or not item.strip() or len(item) > 60 for item in keywords)):
-            raise ModelError("知识条目缺少可在原文核验的摘录或关键词")
+            failures.append({"reason": "invalid_keywords"})
+            continue
+        if re.match(r"^waiting for .+ to finish[.!]?$", summary.strip(), re.I):
+            continue
         if any(marker in evidence.casefold() for marker in (
             "never start or resume recording, change settings, access raw event files",
             "if computer history is unavailable, stopped, paused",
@@ -1375,20 +1402,20 @@ def _extract(text: str, *, completion=None, chunk_size: int | None = None,
     for chunk in chunks:
         facts, rejected = _extract_chunk(chunk, completion)
         if not facts and rejected:
-            # 证据校验失败具有采样随机性：同一资料下一次可能产出合格候选。
-            # 只对“整轮候选均被拒绝”追加一次更严格的逐字引用请求；
-            # 真正的空资料和已有合格候选不增加模型调用。
+            reasons = ",".join(sorted({item["reason"] for item in rejected}))
+
             def strict_completion(instruction, data):
                 return completion(
-                    '上次候选未通过摘要—原文证据校验。仅保留有连续逐字原文支持的结论，'
-                    '不要改写证据中的数字、日期、英文专名或技术标识符；没有合格结论就返回空数组。\n'
-                    + instruction,
-                    data,
+                    f'上次响应未通过校验（{reasons}）。请重新从原文选取至多两条有用的结论。'
+                    '优先选择能独立成立的完整原句，将该句逐字复制到 summary 和 evidence，'
+                    'keywords 填原句中的词组成的数组。顶层必须是 {"facts":[...]}。\n'
+                    + instruction, data,
                 )
 
             facts, retry_rejected = _extract_chunk(chunk, strict_completion)
-            # 只保留最终一次严格尝试的诊断，避免同一候选因重试被重复计数。
-            rejected = retry_rejected
+            # Never turn an invalid response into a successful empty extraction.
+            if facts or retry_rejected:
+                rejected = retry_rejected
         rejected_facts.extend(rejected)
         if failures is not None:
             failures.extend(rejected)
@@ -1697,7 +1724,7 @@ def distill(repo: Path, limit: int | None = 3, project: str = "", *,
             since: str = "", before: str = "", completion=None, concurrency: int = 1,
             source_path: str = "", backend: str = "model", ingested_only: bool = False,
             expected_fingerprint: str = "") -> dict:
-    from amem.pipeline_log import ingest_agent_map, record_event
+    from amem.pipeline_log import distill_reasons, ingest_agent_map, record_event
 
     scope = _INGEST_PATH_SQL if ingested_only else "1"
     skipped = _sync_evaluation_sources(repo, ingested_only=True)[0] if ingested_only else isolate_evaluation_sources(repo)
@@ -1738,7 +1765,8 @@ def distill(repo: Path, limit: int | None = 3, project: str = "", *,
                       "source_day": row["source_day"], "backend": backend}
         value = ("error" if outcome["error"] is not None else
                  "staged" if outcome["facts"] else "no_fact" if outcome["completed"] else "partial")
-        record_event(repo, "distill", **dimensions, outcome=value, count=len(outcome["facts"]))
+        record_event(repo, "distill", **dimensions, outcome=value, count=len(outcome["facts"]),
+                     reasons=distill_reasons(outcome["error"], outcome["failures"]))
         if outcome["facts"]:
             record_event(repo, "prepare", **dimensions, outcome="staged", count=len(outcome["facts"]))
         failures.extend(outcome["failures"])

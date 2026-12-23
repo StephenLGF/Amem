@@ -381,7 +381,7 @@ def distill_history(repo: Path, *, before: str, day: date | str, decision: Capac
     from amem.knowledge import _is_working_material, _publish_mode
     awaiting_exam = skipped = 0
     indexed_paths: set[str] = set()
-    from amem.pipeline_log import record_event
+    from amem.pipeline_log import distill_reasons, record_event
     workers = min(len(rows), decision.concurrency, concurrency or decision.concurrency)
     results = _source_results(repo, rows, completion, workers) if rows else ()
     for row, facts, error in results:
@@ -438,7 +438,8 @@ def distill_history(repo: Path, *, before: str, day: date | str, decision: Capac
                 _clear_failure_queues(db, row["path"])
                 db.execute("DELETE FROM backlog_retry WHERE path=? AND fingerprint=?", claim[:2])
                 db.execute(release_claim, claim)
-            record_event(repo, "distill", **log_fields, outcome="staged" if staged else "no_fact", count=len(staged))
+            record_event(repo, "distill", **log_fields, outcome="staged" if staged else "no_fact",
+                         count=len(staged), reasons=distill_reasons(rejected=getattr(facts, "failures", ())))
             if staged:
                 record_event(repo, "prepare", **log_fields, outcome="staged", count=len(staged))
                 awaiting_exam += 1
@@ -468,7 +469,8 @@ def distill_history(repo: Path, *, before: str, day: date | str, decision: Capac
                          redact_text(str(exc))[:1000]),
                     )
                 db.execute(release_claim, claim)
-            record_event(repo, "distill", **log_fields, outcome="error")
+            record_event(repo, "distill", **log_fields, outcome="error",
+                         reasons=distill_reasons(exc, getattr(facts, "failures", ())))
             errors.append({"source": row["path"], "error": str(exc)})
 
     with _index(repo) as db:

@@ -51,8 +51,36 @@ def _folder(repo):
     return folder
 
 
+_REASONS = frozenset("""
+invalid_json invalid_facts_array invalid_fact invalid_summary invalid_evidence
+invalid_keywords quote_not_found missing_literal unsupported_direction low_cjk_overlap
+timeout transport evidence_rejected source_changed other
+""".split())
+
+
+def distill_reasons(error=None, rejected=()):
+    """Only fixed categories may leave the extraction process."""
+    codes = {item.get("reason") for item in rejected if isinstance(item, dict)}
+    if error is not None:
+        detail = str(error).lower()
+        if "timeout" in detail or "timed out" in detail or "超时" in detail:
+            codes.add("timeout")
+        elif "jsondecodeerror" in detail or "json 对象" in detail:
+            codes.add("invalid_json")
+        elif "原文校验" in detail:
+            if not codes:
+                codes.add("evidence_rejected")
+        elif "源文件已变化" in detail:
+            codes.add("source_changed")
+        elif "模型请求" in detail or "tb 任务" in detail:
+            codes.add("transport")
+        else:
+            codes.add("other")
+    return sorted({code if code in _REASONS else "other" for code in codes})
+
+
 def record_event(repo, kind, *, agent="", project="", source="", source_day="",
-                 backend="", outcome="", count=0):
+                 backend="", outcome="", count=0, reasons=()):
     """Best-effort append. Inputs are labels, not a channel for arbitrary errors."""
     if not isinstance(kind, str) or kind not in NAMES:
         return False
@@ -64,6 +92,8 @@ def record_event(repo, kind, *, agent="", project="", source="", source_day="",
                    agent=_choice(agent, AGENTS), project=_project(project), source_id=source_id,
                    source_day=_day(source_day), backend=_choice(backend, BACKENDS),
                    outcome=_choice(outcome, OUTCOMES), count=_count(count))
+        if kind == "distill" and reasons:
+            row["reasons"] = sorted(_REASONS.intersection(reasons))
         line = (json.dumps(row, separators=(",", ":"), ensure_ascii=True) + "\n").encode("ascii")
         fd = os.open(folder / NAMES[kind], os.O_CREAT | os.O_APPEND | os.O_WRONLY |
                      os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
@@ -146,6 +176,10 @@ def pipeline_report(repo, since="", expected_agents=()):
             entry = bucket.setdefault(outcome, {"events": 0, "count": 0})
             entry["events"] += 1
             entry["count"] += _count(row.get("count"))
+            if kind == "distill" and isinstance(row.get("reasons"), list):
+                totals = item.setdefault("distill_reasons", {})
+                for reason in {r for r in row["reasons"] if isinstance(r, str) and r in _REASONS}:
+                    totals[reason] = totals.get(reason, 0) + 1
             if kind == "distill" and _day(row.get("source_day")):
                 src_day = _day(row["source_day"])
                 source_counts = item.setdefault("distill_by_source_day", {}).setdefault(src_day, {})
