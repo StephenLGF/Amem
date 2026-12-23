@@ -34,7 +34,7 @@ class BacklogConfig:
     """Conservative resource limits; all values can be set through the environment."""
 
     max_per_run: int = 4
-    max_per_day: int = 12
+    max_per_day: int | None = None
     max_concurrency: int = 2
     backoff_seconds: float = 900.0
     max_attempts: int = 3
@@ -57,7 +57,7 @@ class CapacityDecision:
     concurrency: int
     reason: str
     daily_used: int = 0
-    daily_remaining: int = 0
+    daily_remaining: int | None = None
 
 
 def _env_number(names: tuple[str, ...], default: float, low: float, high: float,
@@ -77,13 +77,16 @@ def _env_number(names: tuple[str, ...], default: float, low: float, high: float,
 
 
 def load_config() -> BacklogConfig:
+    # Daily accounting is retained, but an unconfigured day is unlimited.
+    # Keep explicit numeric overrides for operators who deliberately need a cap.
+    daily_limit = _env_number(
+        ("AMEM_BACKLOG_MAX_PER_DAY", "AMEM_BACKLOG_DAILY_LIMIT"), -1, -1, 256, integer=True,
+    )
     return BacklogConfig(
         max_per_run=_env_number(
             ("AMEM_BACKLOG_MAX_PER_RUN", "AMEM_BACKLOG_ROUND_LIMIT"), 4, 0, 64, integer=True,
         ),
-        max_per_day=_env_number(
-            ("AMEM_BACKLOG_MAX_PER_DAY", "AMEM_BACKLOG_DAILY_LIMIT"), 12, 0, 256, integer=True,
-        ),
+        max_per_day=None if daily_limit < 0 else daily_limit,
         max_concurrency=_env_number(
             ("AMEM_BACKLOG_MAX_CONCURRENCY", "AMEM_BACKLOG_CONCURRENCY"), 2, 1, 16, integer=True,
         ),
@@ -241,18 +244,22 @@ def history_budget(repo: Path, day: date | str, *, config: BacklogConfig | None 
     with _index(repo) as db:
         db.executescript(_STATE_SQL)
         used = _daily_used(db, _day_value(day))
-    remaining = max(0, config.max_per_day - used)
+    remaining = None if config.max_per_day is None else max(0, config.max_per_day - used)
     if signal.status != "idle":
         budget = 0
         reason = signal.reason
     else:
-        budget = min(signal.idle_slots, config.max_per_run, remaining)
+        budget = min(signal.idle_slots, config.max_per_run)
+        if remaining is not None:
+            budget = min(budget, remaining)
         if config.max_per_run == 0:
             reason = "历史每轮上限配置为 0"
         elif remaining == 0:
             reason = f"历史每日上限已用完（{used}/{config.max_per_day}）"
         elif budget == 0:
             reason = "TB 没有空闲槽位"
+        elif remaining is None:
+            reason = f"{signal.reason}；不设每日累计上限（今日已领取 {used} 份）"
         else:
             reason = f"{signal.reason}；每日额度剩余 {remaining} 份"
     concurrency = min(budget, signal.idle_slots, config.max_concurrency)
@@ -310,7 +317,9 @@ def _claim(repo: Path, before: str, day: str, decision: CapacityDecision,
         db.executescript(_STATE_SQL)
         db.execute("BEGIN IMMEDIATE")
         used = _daily_used(db, day)
-        limit = min(decision.budget, max(0, config.max_per_day - used))
+        limit = decision.budget
+        if config.max_per_day is not None:
+            limit = min(limit, max(0, config.max_per_day - used))
         rows = []
         if limit:
             rows = db.execute(
@@ -347,7 +356,7 @@ def distill_history(repo: Path, *, before: str, day: date | str, decision: Capac
                     concurrency: int | None = None, now: float | None = None) -> dict:
     """Atomically claim one batch and run it through knowledge's existing extractor.
 
-    Claims count toward the daily resource budget even when extraction fails.
+    Claims are counted for daily reporting, and for any explicit daily cap, even when extraction fails.
     Failed rows stay pending and receive a retry timestamp; exhausted rows are
     retained for inspection but no longer claimed. Other rows continue normally.
     """

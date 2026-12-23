@@ -151,7 +151,10 @@ def run(repo: Path, *, daily_since: date, today: date, use_tb: bool = False) -> 
         "historical_budget": decision.budget,
         "historical_concurrency": historical_report.get("concurrency", 0),
         "historical_daily_used": historical_report.get("daily_used", decision.daily_used),
-        "historical_daily_remaining": max(0, decision.daily_remaining - historical_claimed),
+        "historical_daily_remaining": (
+            None if decision.daily_remaining is None
+            else max(0, decision.daily_remaining - historical_claimed)
+        ),
         "historical_retry_exhausted": historical_report.get("retry_exhausted", 0),
         "historical_retry_backoff": historical_report.get("retry_backoff", 0),
         "historical_failure_queue_1": historical_report.get("failure_queue_1", 0),
@@ -231,7 +234,7 @@ def run_ingest_only(repo: Path, *, limit: int, completion=None, use_tb=False) ->
 
 _HISTORY_SUMMARY_FIELDS = (
     "historical_processed", "historical_pending", "historical_claimed",
-    "historical_budget", "historical_daily_used", "historical_retry_exhausted",
+    "historical_budget", "historical_daily_used", "historical_daily_remaining", "historical_retry_exhausted",
     "historical_retry_backoff", "historical_failure_queue_1", "historical_failure_queue_2",
     "capacity_status", "capacity_reason",
 )
