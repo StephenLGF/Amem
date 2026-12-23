@@ -57,3 +57,22 @@ class RepairTests(unittest.TestCase):
                  patch.object(llm, "build_opener", return_value=opener):
                 llm.complete_json("test", {}, retry=retry)
             self.assertEqual(json.loads(opener.open.call_args.args[0].data)["model"], expected)
+
+    def test_first_writer_retries_missing_file_once(self):
+        import os
+        real_open = os.open
+        attempts = []
+
+        def first_open(path, flags, *args, **kwargs):
+            if flags & os.O_CREAT and str(path).endswith(".sqlite3"):
+                attempts.append(path)
+                if len(attempts) == 1:
+                    raise FileNotFoundError(path)
+            return real_open(path, flags, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as folder, patch("pathlib.Path.home", return_value=Path(folder)):
+            repo = Path(folder) / "vault"
+            with patch("os.open", side_effect=first_open):
+                query_history.record(repo, command="search", query="demo", hits=1)
+            self.assertEqual(len(attempts), 2)
+            self.assertEqual(query_history.usage(repo), {"queries": 1, "with_hits": 1})
