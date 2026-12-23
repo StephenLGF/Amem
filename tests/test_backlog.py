@@ -251,10 +251,10 @@ class BacklogMaintenanceTest(unittest.TestCase):
             self.assertEqual(exhausted["historical_claimed"], 0)
             self.assertEqual(exhausted["historical_retry_exhausted"], 1)
             self.assertEqual(sum(call.args[0] == "bad" for call in calls.call_args_list), 3)
-            self.assertEqual((exhausted["historical_pending"], exhausted["ready"]), (1, 0))
+            self.assertEqual((exhausted["historical_pending"], exhausted["ready"]), (0, 0))
             with _index(self.repo) as db:
                 states = dict(db.execute("SELECT state,count(*) FROM source GROUP BY state"))
-                self.assertEqual(states, {"pending": 1, "skipped": 2})
+                self.assertEqual(states, {"failed": 1, "skipped": 2})
                 self.assertEqual(db.execute("SELECT count(*) FROM fact").fetchone()[0], 0)
 
     def test_default_history_keeps_draining_past_twelve_same_day(self):

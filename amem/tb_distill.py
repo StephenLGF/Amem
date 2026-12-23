@@ -281,9 +281,15 @@ def tb_completion_pool(concurrency: int):
     """
     with tb_task_pool(concurrency) as submit:
         def complete(instruction: str, data: object) -> dict:
-            return retry_transient(
-                lambda: submit("amem 知识提炼", lambda: complete_json(instruction, data)),
-            )
+            attempted = False
+
+            def attempt():
+                nonlocal attempted
+                retry = attempted
+                attempted = True
+                return submit("amem 知识提炼", lambda: complete_json(instruction, data, retry=retry))
+
+            return retry_transient(attempt)
 
         yield complete
 

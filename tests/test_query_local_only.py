@@ -57,6 +57,23 @@ class QueryLocalOnlyTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assert_gap(json.loads(out.getvalue()))
 
+    def test_chat_daily_defaults_to_model_unless_disabled(self):
+        for flags, expected in [([], True), (["--llm"], True), (["--no-llm"], False)]:
+            output = io.StringIO()
+            with self.subTest(flags=flags), patch("sys.stdin", io.StringIO("2026-12-14日报\n")), \
+                    contextlib.redirect_stdout(output), patch.object(knowledge, "_daily_evidence", return_value=[]), \
+                    patch.object(knowledge, "_model_answer", return_value={"mode": "llm"}) as model:
+                self.assertEqual(chat.main(["--memory-repo", str(self.repo), "--json", *flags]), 0)
+                self.assertEqual(model.called, expected)
+                self.assertEqual(json.loads(output.getvalue())["mode"], "llm" if expected else "fallback")
+
+    def test_chat_failure_does_not_suggest_enabling_model_again(self):
+        with patch.object(knowledge, "_model_answer", side_effect=knowledge.ModelError("请求超时")), \
+                patch.object(knowledge, "_search_evidence", return_value=[{"source": "projects/demo.md"}]):
+            result = knowledge.answer("柜台迁移情况", repo=self.repo)
+        self.assertEqual(result["errors"], ["请求超时"])
+        self.assertNotIn("--llm", result["answer"] + result["hint"])
+
     def test_chat_queries_from_same_read_only_answer_path(self):
         out = io.StringIO()
         with patch.object(knowledge, "complete_json", side_effect=self.gap):

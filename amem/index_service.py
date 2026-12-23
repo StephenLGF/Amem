@@ -209,7 +209,16 @@ def _local_tag_hits(documents: list[dict[str, Any]], repo: Path, query: str,
         score = _formal_quote_score(document["quote"], exact, concepts, identifiers) if exact else 1.0
         if score:
             found[score].append(_row(document, repo, score=score, backend="local_evidence"))
-    return (found[1.0] + found[0.95])[:limit]
+    # Prefer independent sources within a relevance band, retaining all excerpts.
+    result = []
+    for band in found.values():
+        seen = set()
+        repeats = []
+        for hit in band:
+            (repeats if hit["source"] in seen else result).append(hit)
+            seen.add(hit["source"])
+        result.extend(repeats)
+    return result[:limit]
 
 
 _ES_FIELDS = (*_DOC_FIELDS, "source_day")

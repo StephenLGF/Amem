@@ -142,7 +142,8 @@ Agent 日常写入请优先使用：amem submit --file - （kind=learn，带 evi
 用法：
   amem distill list [--pending] [--project 项目] [--date YYYY-MM-DD] [--limit 20] [--offset 0] [--json]
   amem distill SOURCE_ID [--memory-repo DIR] [--json]
-  amem distill [--limit N] [--project 项目] [--status] [--memory-repo DIR] [--json]
+  amem distill [--limit N] [--project 项目] [--memory-repo DIR] [--json]
+  amem distill --status [--limit N] [--project 项目] [--json]  # 含失败队列与 failed
 """,
     "index": """amem index - 显式回填、同步并查看本地证据检索索引
 
@@ -187,7 +188,9 @@ Agent 日常写入请优先使用：amem submit --file - （kind=learn，带 evi
     "chat": """amem chat - 多轮只读问答，可在缺证时读指定代码或需求/设计文档，不自动入库
 
 用法：
-  amem chat [--project 项目] [--limit N] [--memory-repo DIR] [--repo 代码仓 | --doc 文档] [--llm | --no-llm] [--json]
+  amem chat [--project 项目] [--limit N] [--memory-repo DIR] [--repo 代码仓 | --doc 文档] [--no-llm] [--json]
+
+默认使用已配置模型回答，包括日报。--no-llm 仅做本地检索和摘要。
 """,
     "status": """amem status - 只读查看归档同步与知识整理运行状态
 
@@ -245,6 +248,52 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
 
+def _status_text(value: object) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
+def _maintenance_summary() -> dict:
+    """Read the real scheduled-maintenance summary without exposing parse errors."""
+    path = Path.home() / "Library" / "Application Support" / "amem" / "knowledge-maintenance.json"
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _live_extraction_counts(repo: Path) -> tuple[int | None, int | None, int | None]:
+    """只读实时队列：daily=ingest 新资料，historical=其余归档，awaiting_exam=待考试。
+
+    定时维护摘要由 run_scheduled 写入，没有 daily_since；队列按路径而非日期划分，
+    与 maintenance.run_ingest_only / backlog 的口径一致。绝不创建或迁移索引。
+    """
+    import sqlite3
+    from contextlib import closing
+
+    from amem.knowledge import _INGEST_PATH_SQL
+
+    database = repo / ".amem" / "knowledge.sqlite3"
+    if not database.is_file():
+        return None, None, None
+    try:
+        # A URI is required so mode=ro cannot create a missing database.
+        uri = database.resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True)) as connection:
+            row = connection.execute(
+                f"""
+                SELECT count(CASE WHEN state='pending' AND {_INGEST_PATH_SQL} THEN 1 END),
+                       count(CASE WHEN state='pending' AND NOT {_INGEST_PATH_SQL} THEN 1 END),
+                       count(CASE WHEN state='awaiting_exam' THEN 1 END)
+                FROM source
+                """
+            ).fetchone()
+        return (int(row[0]), int(row[1]), int(row[2])) if row is not None else (None, None, None)
+    except (OSError, sqlite3.Error, TypeError, ValueError):
+        # Old, partial, corrupt, or unreadable indexes have no live counts.
+        return None, None, None
+
+
 def _cmd_status(argv: list[str]) -> int:
     from amem.health import read_status
     from amem.store import resolve_memory_repo
@@ -271,7 +320,23 @@ def _cmd_status(argv: list[str]) -> int:
         return 0
     if args.since or args.expected_agents:
         parser.error("--since / --expected-agents 需要 --pipeline")
-    result = read_status(resolve_memory_repo(args.memory_repo))
+    repo = resolve_memory_repo(args.memory_repo)
+    from amem.query_history import usage
+    result = read_status(repo)
+    result["cli_usage_7d"] = usage(repo)
+    base = result["extraction"]
+    maintenance = _maintenance_summary()
+    daily, historical, awaiting_exam = _live_extraction_counts(repo)
+    result["extraction"] = {
+        "distill_backend": base["distill_backend"],
+        "scope": _status_text(maintenance.get("scope")),
+        "completed_at": _status_text(maintenance.get("completed_at")),
+        # 实时队列优先；索引不可用时保留 read_status 的兼容值（通常为 null）。
+        "daily_pending": daily if daily is not None else base["daily_pending"],
+        "historical_pending": historical if historical is not None else base["historical_pending"],
+        "awaiting_exam": awaiting_exam,
+        "error_count": base["error_count"],
+    }
     if args.json:
         print(json.dumps(result, ensure_ascii=False))
         return 0
@@ -279,13 +344,19 @@ def _cmd_status(argv: list[str]) -> int:
         return "null" if value is None else str(value)
 
     archive, extraction = result["archive"], result["extraction"]
+    counts = result["cli_usage_7d"]
+    if counts is not None:
+        print(f"近七天本机 CLI 留存查询 {counts['queries']} 次，其中 {counts['with_hits']} 次有检索结果")
     print("归档同步：")
     print(f"  最后成功：{display(archive['last_success'])}")
     print(f"  清洗后端：{display(archive['cleanup_backend'])}")
     print("知识整理：")
     print(f"  提炼后端：{display(extraction['distill_backend'])}")
-    print(f"  每日待提炼：{display(extraction['daily_pending'])}")
-    print(f"  历史待提炼：{display(extraction['historical_pending'])}")
+    print(f"  维护范围：{display(extraction['scope'])}")
+    print(f"  最近完成：{display(extraction['completed_at'])}")
+    print(f"  每日待提炼：{display(extraction['daily_pending'])}（ingest 新资料）")
+    print(f"  历史待提炼：{display(extraction['historical_pending'])}（归档 history/tasks）")
+    print(f"  已提炼来源（awaiting_exam，旧状态）：{display(extraction['awaiting_exam'])}")
     print(f"  上次失败数：{display(extraction['error_count'])}")
     return 0
 
@@ -434,10 +505,12 @@ def _cmd_knowledge(command: str, argv: list[str]) -> int:
     if command == "ingest":
         parser.add_argument("path", type=Path)
         parser.add_argument("--agent", default=os.environ.get("AMEM_AGENT", ""), help="来源 Agent，用于接收日志")
+        parser.add_argument("--source-day", default="", help="原始事件的北京时间日期 YYYY-MM-DD，不填则按接收日期")
     else:
         parser.add_argument("--limit", type=int, default=3 if command == "distill" else 8)
     if command == "distill":
-        parser.add_argument("--status", action="store_true")
+        parser.add_argument("--status", action="store_true",
+                            help="查看正常队列、两张失败队列和已丢弃数量")
         parser.add_argument("source_id", nargs="?")
     if command == "ask":
         parser.add_argument("query")
@@ -458,7 +531,10 @@ def _cmd_knowledge(command: str, argv: list[str]) -> int:
     if command != "ingest" and not 1 <= args.limit <= 30:
         parser.error("--limit 取值 1–30")
     if command == "ingest":
-        result = ingest_file(args.path, args.project, repo, agent=args.agent)
+        try:
+            result = ingest_file(args.path, args.project, repo, agent=args.agent, source_day=args.source_day)
+        except ValueError as exc:
+            parser.error(str(exc))
     elif command == "distill":
         if args.source_id:
             if args.status:
@@ -526,11 +602,29 @@ def _cmd_daily(argv: list[str]) -> int:
         p.add_argument("--status", default="done", choices=("done", "doing", "in_progress", "todo", "blocked"))
         p.add_argument("--agent", default="antigravity")
         p.add_argument("--source")
+        p.add_argument("--source-id", help="绑定 ingest 回执的 source_id，须同时提供 --fingerprint")
+        p.add_argument("--fingerprint", help="绑定 ingest 回执的材料版本")
         p.add_argument("--key")
         p.add_argument("--date")
         p.add_argument("--memory-repo")
         p.add_argument("--json", action="store_true")
         a = p.parse_args(rest)
+        if a.source_id or a.fingerprint:
+            from amem.knowledge import resolve_daily_ingest
+            from amem.store import project_slug, resolve_memory_repo
+            if a.source or not (a.source_id and a.fingerprint and a.key):
+                p.error("关联 ingest 时须提供 --source-id、--fingerprint 和稳定的 --key，不再使用 --source")
+            try:
+                origin = resolve_daily_ingest(resolve_memory_repo(a.memory_repo), a.source_id, a.fingerprint)
+            except ValueError as exc:
+                p.error(str(exc))
+            if a.date and a.date != origin["source_day"]:
+                p.error("日报日期与已接收材料的原始日期不一致")
+            if (a.project or a.workspace) and project_slug(a.project or a.workspace) != origin["project"]:
+                p.error("日报项目与已接收材料的项目不一致")
+            a.date = origin["source_day"]
+            a.project = origin["project"]
+            a.source = f'ingest:{a.source_id}@{a.fingerprint} [[{origin["path"]}]]'
         res = log_daily_progress(
             a.title,
             summary=a.summary,

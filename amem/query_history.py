@@ -78,7 +78,17 @@ def _history_db(repo: Path | str, *, write: bool):
             raise ValueError("unsafe query history directory")
         name = hashlib.sha256(os.fsencode(vault)).hexdigest() + ".sqlite3"
         file_flags = (flags & ~os.O_ACCMODE) | os.O_RDWR | os.O_CREAT if write else flags
-        file_fd = os.open(name, file_flags, 0o600, dir_fd=directory_fd)
+        # Concurrent first opens on macOS can return ENOENT even with O_CREAT.
+        # Retry only that race, anchored to the same checked directory.
+        for attempt in range(3):
+            try:
+                file_fd = os.open(name, file_flags, 0o600, dir_fd=directory_fd)
+                break
+            except FileNotFoundError:
+                if not write or attempt == 2:
+                    raise
+                import time
+                time.sleep(0.01)
         try:
             if not _private(os.fstat(file_fd), directory=False):
                 raise ValueError("unsafe query history database")
@@ -108,6 +118,8 @@ def record(repo: Path | str, *, command: str, query: str, project: str = "",
         if not safe_query or command not in {"search", "ask"} or scope not in _SCOPES:
             return
         with _history_db(repo, write=True) as db:
+            # Serialize first-use schema creation and retention with the insert.
+            db.execute("BEGIN IMMEDIATE")
             db.execute(_SCHEMA)
             db.execute(
                 "INSERT INTO query_history(recorded_at,command,query,project,scope,hits) VALUES (?,?,?,?,?,?)",
@@ -164,3 +176,22 @@ def list_history(repo: Path | str, *, project: str = "", limit: int = 15) -> dic
     except (OSError, RuntimeError, ValueError, TypeError, sqlite3.Error):
         available = False
     return {"count": len(entries), "entries": entries, "available": available}
+
+
+def usage(repo: Path | str) -> dict | None:
+    """Count retained CLI calls, without reading or returning the queries."""
+    from datetime import timedelta
+
+    start = (datetime.now().astimezone().date() - timedelta(days=6)).isoformat()
+    try:
+        with _history_db(repo, write=False) as db:
+            total, matched = db.execute(
+                "SELECT count(*), count(CASE WHEN hits>0 THEN 1 END) FROM query_history "
+                "WHERE substr(recorded_at,1,10) BETWEEN ? AND ?",
+                (start, datetime.now().astimezone().date().isoformat()),
+            ).fetchone()
+    except FileNotFoundError:
+        total = matched = 0
+    except (OSError, RuntimeError, ValueError, TypeError, sqlite3.Error):
+        return None
+    return {"queries": total, "with_hits": matched}

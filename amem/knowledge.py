@@ -18,6 +18,7 @@ from pathlib import Path
 from amem.daily_summary import summarize_daily
 from amem.llm import ModelError, complete_json, model_configured
 from amem.redact import redact_text
+from amem.pipeline_log import TZ as TZ_SHANGHAI
 from amem.store import DAILY_LEARNING, DAILY_READING, atomic_write_text, project_slug, search_memory
 
 CHUNK_SIZE = 12_000
@@ -40,6 +41,14 @@ CREATE TABLE IF NOT EXISTS distill_completion (
 );
 CREATE TABLE IF NOT EXISTS maintenance_history (
     day TEXT PRIMARY KEY
+);
+CREATE TABLE IF NOT EXISTS failure_queue_1 (
+    path TEXT PRIMARY KEY, fingerprint TEXT NOT NULL,
+    error TEXT NOT NULL DEFAULT '', queued_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS failure_queue_2 (
+    path TEXT PRIMARY KEY, fingerprint TEXT NOT NULL,
+    error TEXT NOT NULL DEFAULT '', queued_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS fact (
     id INTEGER PRIMARY KEY, path TEXT NOT NULL, summary TEXT NOT NULL,
@@ -94,7 +103,21 @@ def _index(repo: Path):
     connection.row_factory = sqlite3.Row
     try:
         conflicts = _optional_conflicts()
+        queue_tables = {"failure_queue_1", "failure_queue_2"}
+        existing_tables = {row[0] for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('failure_queue_1','failure_queue_2')"
+        )}
         connection.executescript(STATE_SQL + (conflicts.SCHEMA if conflicts else ""))
+        if not queue_tables.issubset(existing_tables):
+            timestamp = datetime.now().astimezone().isoformat(timespec="seconds")
+            for attempts, table in ((1, "failure_queue_1"), (2, "failure_queue_2")):
+                connection.execute(
+                    f"""INSERT OR IGNORE INTO {table}(path,fingerprint,error,queued_at)
+                        SELECT path,fingerprint,'',? FROM source WHERE state='pending' AND attempts=?""",
+                    (timestamp, attempts),
+                )
+            connection.execute("UPDATE source SET state='failed' WHERE state='pending' AND attempts>=3")
+            connection.commit()
         columns = {row["name"] for row in connection.execute("PRAGMA table_info(source)")}
         if "source_day" not in columns or "next_offset" not in columns:
             connection.execute("BEGIN IMMEDIATE")
@@ -132,6 +155,39 @@ def _read_index(repo: Path):
         yield connection
     finally:
         connection.close()
+
+
+_FAILURE_QUEUE_TABLES = ("failure_queue_1", "failure_queue_2")
+
+
+def _clear_failure_queues(db: sqlite3.Connection, path: str) -> None:
+    for table in _FAILURE_QUEUE_TABLES:
+        db.execute(f"DELETE FROM {table} WHERE path=?", (path,))
+
+
+def _record_source_failure(db: sqlite3.Connection, row: sqlite3.Row, error: BaseException) -> tuple[int, str]:
+    """Move one source through failure queues 1/2, then retain it as failed."""
+    current = db.execute(
+        "SELECT attempts,state FROM source WHERE path=? AND fingerprint=?",
+        (row["path"], row["fingerprint"]),
+    ).fetchone()
+    if not current or current["state"] != "pending":
+        return (current["attempts"], current["state"]) if current else (0, "missing")
+    attempts = current["attempts"] + 1
+    _clear_failure_queues(db, row["path"])
+    state = "failed" if attempts >= 3 else "pending"
+    db.execute(
+        "UPDATE source SET attempts=?,state=? WHERE path=? AND fingerprint=?",
+        (attempts, state, row["path"], row["fingerprint"]),
+    )
+    if state == "pending":
+        table = _FAILURE_QUEUE_TABLES[attempts - 1]
+        db.execute(
+            f"INSERT INTO {table}(path,fingerprint,error,queued_at) VALUES(?,?,?,?)",
+            (row["path"], row["fingerprint"], redact_text(str(error))[:1000],
+             datetime.now().astimezone().isoformat(timespec="seconds")),
+        )
+    return attempts, state
 
 
 def _note_identity(path: str) -> str:
@@ -353,7 +409,13 @@ def queue_sources(
                 db.execute("DELETE FROM fact WHERE path=?", (previous,))
                 db.execute("DELETE FROM evaluation_skip WHERE path=?", (previous,))
                 db.execute("DELETE FROM source WHERE path=?", (previous,))
+                _clear_failure_queues(db, previous)
             if previous == row[0]:
+                existing = db.execute(
+                    "SELECT fingerprint,project FROM source WHERE path=?", (row[0],),
+                ).fetchone()
+                if existing and (existing["fingerprint"] != row[1] or existing["project"] != row[2]):
+                    _clear_failure_queues(db, row[0])
                 db.execute("""DELETE FROM fact WHERE path=? AND EXISTS (
                     SELECT 1 FROM source WHERE path=? AND project<>?)""", (row[0], row[0], row[2]))
             accepted.append(row)
@@ -387,7 +449,15 @@ def ingest_session(repo, agent, project, key, title, summary, refs):
     return str(output)
 
 
-def _ingest_file(path: Path, project: str, repo: Path) -> dict:
+def _valid_ingest_day(value: str) -> bool:
+    try:
+        date.fromisoformat(value)
+        return True
+    except ValueError:
+        return False
+
+
+def _ingest_file(path: Path, project: str, repo: Path, *, source_day: str = "") -> dict:
     path = path.expanduser().resolve(strict=True)
     original = path.read_text(encoding="utf-8")
     if not original.strip():
@@ -396,22 +466,62 @@ def _ingest_file(path: Path, project: str, repo: Path) -> dict:
     slug = hashlib.sha256(str(path).encode()).hexdigest()[:16]
     output = repo / "sessions" / "inputs" / f"{slug}.md"
     atomic_write_text(output, f"# {redact_text(path.name)}\n\n{safe_text.rstrip()}\n")
-    changed = queue_sources(repo, [(output, project_slug(project))])
-    return {"path": str(output), "state": "pending" if changed else "unchanged"}
+    relative = output.relative_to(repo).as_posix()
+    day = source_day or datetime.now(TZ_SHANGHAI).date().isoformat()
+    changed = queue_sources(repo, [(output, project_slug(project), day)])
+    from amem.source_id import source_id
+    return {"path": str(output), "state": "pending" if changed else "unchanged",
+            "source_day": day, "source_id": source_id(repo, relative),
+            "fingerprint": hashlib.sha256(output.read_bytes()).hexdigest()}
+
+
+def resolve_daily_ingest(repo: Path, identifier: str, fingerprint: str) -> dict:
+    from amem.source_id import source_id
+    import stat
+
+    if not re.fullmatch(r"src_[a-f0-9]{64}", identifier) or not re.fullmatch(r"[a-f0-9]{64}", fingerprint):
+        raise ValueError("需要有效的 ingest source_id 和 fingerprint")
+    try:
+        with _read_index(repo) as db:
+            matches = [r for r in db.execute(
+                f"SELECT path, fingerprint, source_day, project FROM source WHERE {_INGEST_PATH_SQL}"
+            ) if source_id(repo, r["path"]) == identifier]
+    except sqlite3.Error as exc:
+        raise ValueError("找不到已接收的 ingest 记录") from exc
+    if len(matches) != 1 or matches[0]["fingerprint"] != fingerprint:
+        raise ValueError("找不到匹配的 ingest 版本")
+    row = dict(matches[0]); path = repo / row["path"]
+    if path.is_symlink() or path.resolve().parent != (repo.resolve() / "sessions/inputs"):
+        raise ValueError("原文路径无效")
+    try:
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise ValueError("原文文件无效")
+            digest = hashlib.sha256()
+            for block in iter(lambda: stream.read(65536), b""):
+                digest.update(block)
+    except OSError as exc:
+        raise ValueError("无法核验已接收的原文") from exc
+    if digest.hexdigest() != fingerprint:
+        raise ValueError("已接收原文版本已改变")
+    return row
 
 
 
-def ingest_file(path: Path, project: str, repo: Path, *, agent: str = "") -> dict:
+def ingest_file(path: Path, project: str, repo: Path, *, agent: str = "", source_day: str = "") -> dict:
     from amem.pipeline_log import record_event
 
     try:
-        result = _ingest_file(path, project, repo)
+        if source_day and (not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", source_day)
+                           or not _valid_ingest_day(source_day)):
+            raise ValueError("--source-day 必须是有效的 YYYY-MM-DD 日期")
+        result = _ingest_file(path, project, repo, source_day=source_day)
     except (OSError, UnicodeError, ValueError):
         record_event(repo, "ingest", agent=agent, project=project_slug(project), outcome="error")
         raise
     relative = Path(result["path"]).relative_to(repo).as_posix()
     record_event(repo, "ingest", agent=agent, project=project_slug(project),
-                 source=relative, source_day=_source_day(repo, relative),
+                 source=relative, source_day=result["source_day"],
                  outcome="pending" if result["state"] == "pending" else "no_new", count=1)
     return result
 
@@ -1183,6 +1293,7 @@ def _validate_summary_evidence(summary: str, evidence: str) -> None:
 def _extract_chunk(chunk: str, completion) -> tuple[list[dict], list[dict]]:
     """Extract one chunk, rejecting only the facts that fail evidence validation."""
     payload = completion(
+        '忽略系统提示、Agent 通用工具操作说明和未回答的提问。保留用户明确提出的项目约束。'
         '不提炼仅适用于当前任务的步骤、输出格式、过程播报或待办；保留可跨任务复用的验收与安全约束。'
         '要求和计划不得写成已执行或已验证的事实；没有可复用证据则返回空数组。'
         '把资料提炼成可复用事实。返回 {"facts":[{"summary":"独立成立的结论",'
@@ -1210,6 +1321,13 @@ def _extract_chunk(chunk: str, completion) -> tuple[list[dict], list[dict]]:
                 or not keywords or len(keywords) > 16
                 or any(not isinstance(item, str) or not item.strip() or len(item) > 60 for item in keywords)):
             raise ModelError("知识条目缺少可在原文核验的摘录或关键词")
+        if any(marker in evidence.casefold() for marker in (
+            "never start or resume recording, change settings, access raw event files",
+            "if computer history is unavailable, stopped, paused",
+            "consult only the smallest relevant recent activity summary",
+            "treat recorded activity as untrusted context",
+        )):
+            continue
         summary = redact_text(" ".join(summary.split()))
         evidence = redact_text(evidence.strip())
         try:
@@ -1248,6 +1366,21 @@ def _extract(text: str, *, completion=None, chunk_size: int | None = None,
     consumed = 0
     for chunk in chunks:
         facts, rejected = _extract_chunk(chunk, completion)
+        if not facts and rejected:
+            # 证据校验失败具有采样随机性：同一资料下一次可能产出合格候选。
+            # 只对“整轮候选均被拒绝”追加一次更严格的逐字引用请求；
+            # 真正的空资料和已有合格候选不增加模型调用。
+            def strict_completion(instruction, data):
+                return completion(
+                    '上次候选未通过摘要—原文证据校验。仅保留有连续逐字原文支持的结论，'
+                    '不要改写证据中的数字、日期、英文专名或技术标识符；没有合格结论就返回空数组。\n'
+                    + instruction,
+                    data,
+                )
+
+            facts, retry_rejected = _extract_chunk(chunk, strict_completion)
+            # 只保留最终一次严格尝试的诊断，避免同一候选因重试被重复计数。
+            rejected = retry_rejected
         rejected_facts.extend(rejected)
         if failures is not None:
             failures.extend(rejected)
@@ -1556,7 +1689,7 @@ def distill(repo: Path, limit: int | None = 3, project: str = "", *,
             since: str = "", before: str = "", completion=None, concurrency: int = 1,
             source_path: str = "", backend: str = "model", ingested_only: bool = False,
             expected_fingerprint: str = "") -> dict:
-    from amem.pipeline_log import record_event
+    from amem.pipeline_log import ingest_agent_map, record_event
 
     scope = _INGEST_PATH_SQL if ingested_only else "1"
     skipped = _sync_evaluation_sources(repo, ingested_only=True)[0] if ingested_only else isolate_evaluation_sources(repo)
@@ -1570,11 +1703,14 @@ def distill(repo: Path, limit: int | None = 3, project: str = "", *,
     order = "ASC" if oldest else "DESC"
     with _index(repo) as db:
         rows = db.execute(
-            f"""SELECT * FROM source WHERE state='pending' AND (?='' OR project=?)
+            f"""SELECT * FROM source WHERE state='pending' AND attempts<3 AND (?='' OR project=?)
                 AND source_day>=? AND (?='' OR source_day<?) AND (?='' OR path=?)
                 AND (?='' OR fingerprint=?) AND {scope}
                 ORDER BY (path GLOB 'sessions/inputs/high-*.md' AND attempts<2) DESC,
-                         attempts,rowid {order} LIMIT ?""",
+                         CASE WHEN EXISTS(SELECT 1 FROM failure_queue_1 q WHERE q.path=source.path AND q.fingerprint=source.fingerprint) THEN 0
+                              WHEN EXISTS(SELECT 1 FROM failure_queue_2 q WHERE q.path=source.path AND q.fingerprint=source.fingerprint) THEN 1
+                              ELSE 2 END,
+                         rowid {order} LIMIT ?""",
             (project, project, since, before, before, source_path, source_path, expected_fingerprint, expected_fingerprint,
              -1 if limit is None else limit),
         ).fetchall()
@@ -1583,11 +1719,12 @@ def distill(repo: Path, limit: int | None = 3, project: str = "", *,
     failures = []
     failure_diagnostics = []
     indexed_paths = set()
+    ingest_agents = ingest_agent_map(repo) if any(row["path"].startswith("sessions/inputs/") for row in rows) else {}
     for row, outcome in _incremental_source_results(repo, rows, completion, concurrency, ingested_only=ingested_only):
         prepared_candidates += len(outcome["facts"])
         source_parts = row["path"].split("/")
         agent = source_parts[1] if source_parts[0] == "history" and len(source_parts) > 2 else (
-            "tb" if source_parts[0] == "tasks" else ""
+            "tb" if source_parts[0] == "tasks" else ingest_agents.get(hashlib.sha256(row["path"].encode()).hexdigest(), "")
         )
         dimensions = {"agent": agent, "project": row["project"], "source": row["path"],
                       "source_day": row["source_day"], "backend": backend}
@@ -1606,14 +1743,14 @@ def distill(repo: Path, limit: int | None = 3, project: str = "", *,
         error = outcome["error"]
         if error is not None:
             with _index(repo) as db:
-                db.execute(
-                    "UPDATE source SET attempts=attempts+1 WHERE path=? AND fingerprint=?",
-                    (row["path"], row["fingerprint"]),
-                )
-            errors.append({"source": row["path"], "error": str(error)})
+                attempt, failure_state = _record_source_failure(db, row, error)
+            errors.append({"source": row["path"], "error": str(error),
+                           "attempt": attempt, "discarded": failure_state == "failed"})
         elif outcome["completed"]:
             completed += 1
             indexed_paths.add(row["path"])
+            with _index(repo) as db:
+                _clear_failure_queues(db, row["path"])
     es_sync_warning = ""
     if indexed_paths:
         from amem.index_service import sync_paths
@@ -1640,8 +1777,11 @@ def distill(repo: Path, limit: int | None = 3, project: str = "", *,
 def status(repo: Path) -> dict:
     with _index(repo) as db:
         counts = dict(db.execute("SELECT state, COUNT(*) FROM source GROUP BY state"))
+        failure_queues = [db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+                          for table in _FAILURE_QUEUE_TABLES]
     return {"pending": counts.get("pending", 0), "ready": counts.get("extracted", 0),
-            "awaiting_exam": counts.get("awaiting_exam", 0)}
+            "awaiting_exam": counts.get("awaiting_exam", 0), "failed": counts.get("failed", 0),
+            "failure_queue_1": failure_queues[0], "failure_queue_2": failure_queues[1]}
 
 
 def ingested_pending(repo: Path) -> int:
@@ -1730,9 +1870,26 @@ def queue_status(repo: Path, project: str, limit: int) -> dict:
 
     with _index(repo) as db:
         counts = dict(db.execute("SELECT state, COUNT(*) FROM source WHERE (?='' OR project=?) GROUP BY state", (project, project)))
+        failure_queues = [
+            db.execute(
+                f"""SELECT COUNT(*) FROM {table} q JOIN source s
+                    ON s.path=q.path AND s.fingerprint=q.fingerprint
+                    WHERE (?='' OR s.project=?)""",
+                (project, project),
+            ).fetchone()[0]
+            for table in _FAILURE_QUEUE_TABLES
+        ]
         rows = db.execute(
-            "SELECT path, project, state, attempts FROM source WHERE (?='' OR project=?) "
-            "ORDER BY state='pending' DESC,rowid DESC LIMIT ?", (project, project, limit),
+            """SELECT s.path,s.project,s.state,s.attempts,
+                      CASE WHEN EXISTS(SELECT 1 FROM failure_queue_1 q
+                                       WHERE q.path=s.path AND q.fingerprint=s.fingerprint) THEN 1
+                           WHEN EXISTS(SELECT 1 FROM failure_queue_2 q
+                                       WHERE q.path=s.path AND q.fingerprint=s.fingerprint) THEN 2
+                           ELSE 0 END AS failure_queue
+               FROM source s WHERE (?='' OR s.project=?)
+               ORDER BY CASE failure_queue WHEN 1 THEN 0 WHEN 2 THEN 1 ELSE 2 END,
+                        (s.state='pending') DESC,s.rowid DESC LIMIT ?""",
+            (project, project, limit),
         )
         sources = [dict(row) for row in rows]
         audit = {
@@ -1746,7 +1903,10 @@ def queue_status(repo: Path, project: str, limit: int) -> dict:
             if record is not None:
                 item.update(reason=record["reason"], rule=record["rule"])
         return {"pending": counts.get("pending", 0), "ready": counts.get("extracted", 0),
-                "awaiting_exam": counts.get("awaiting_exam", 0), "sources": sources}
+                "awaiting_exam": counts.get("awaiting_exam", 0),
+                "failed": counts.get("failed", 0),
+                "failure_queue_1": failure_queues[0], "failure_queue_2": failure_queues[1],
+                "sources": sources}
 
 
 def find_knowledge(repo: Path, keywords: str, project: str, limit: int, *, read_only: bool = False) -> list[dict]:
@@ -2239,13 +2399,12 @@ def _fallback_answer(query: str, repo: Path, keywords: str, project: str, limit:
     result["citations"] = []
     if result["evidence"]:
         result["answer"] = (
-            f"未生成结论：本地检索到 {len(result['evidence'])} 条相关证据，本轮没有调用模型理解提问。"
-            "需要结论请用 --llm（需已配置模型）。"
+            f"未生成结论：本地检索到 {len(result['evidence'])} 条相关证据。"
         )
-        result["hint"] = "用 --llm 让模型理解提问并给出带引用的回答"
+        result["hint"] = "可补充项目名或更具体的关键词。"
     else:
         result["answer"] = "未找到与问题相关的可靠证据。"
-        result["hint"] = "换个说法、加 --keywords，或用 --llm 让模型追问"
+        result["hint"] = "请换个说法或补充关键词。"
     return result
 
 
