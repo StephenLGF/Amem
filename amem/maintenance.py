@@ -148,7 +148,10 @@ def run(repo: Path, *, daily_since: date, today: date, use_tb: bool = False) -> 
         "historical_budget": decision.budget,
         "historical_concurrency": historical_report.get("concurrency", 0),
         "historical_daily_used": historical_report.get("daily_used", decision.daily_used),
-        "historical_daily_remaining": max(0, decision.daily_remaining - historical_claimed),
+        "historical_daily_remaining": (
+            None if decision.daily_remaining is None
+            else max(0, decision.daily_remaining - historical_claimed)
+        ),
         "historical_retry_exhausted": historical_report.get("retry_exhausted", 0),
         "historical_retry_backoff": historical_report.get("retry_backoff", 0),
         "capacity_status": decision.status,

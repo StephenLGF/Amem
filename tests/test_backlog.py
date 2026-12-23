@@ -58,6 +58,18 @@ class CapacityTest(unittest.TestCase):
         self.assertEqual(read_capacity(self.state).status, "unknown")
         self.assertEqual(parse_capacity({"running": True, "concurrency": "many"}).status, "unknown")
 
+    def test_default_history_has_no_daily_cap_but_explicit_caps_remain(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertIsNone(load_config().max_per_day)
+        for raw, expected in (("-1", None), ("", None), ("unlimited", None),
+                              ("12", 12), ("0", 0), ("999", 256)):
+            with self.subTest(raw=raw), patch.dict(
+                os.environ, {"AMEM_BACKLOG_MAX_PER_DAY": raw}, clear=True
+            ):
+                self.assertEqual(load_config().max_per_day, expected)
+        with patch.dict(os.environ, {"AMEM_BACKLOG_DAILY_LIMIT": "7"}, clear=True):
+            self.assertEqual(load_config().max_per_day, 7)
+
     def test_daily_per_run_limit_defaults_and_clamps_to_safe_bounds(self):
         with patch.dict(os.environ, {}, clear=True):
             self.assertEqual(load_config().daily_max_per_run, 10)
@@ -244,6 +256,22 @@ class BacklogMaintenanceTest(unittest.TestCase):
                 states = dict(db.execute("SELECT state,count(*) FROM source GROUP BY state"))
                 self.assertEqual(states, {"pending": 1, "skipped": 2})
                 self.assertEqual(db.execute("SELECT count(*) FROM fact").fetchone()[0], 0)
+
+    def test_default_history_keeps_draining_past_twelve_same_day(self):
+        self.queue(*(f"old-{i}" for i in range(17)))
+        self.config = BacklogConfig()
+        self.capacity = CapacitySignal("idle", 8, "大量空闲槽位")
+        reports = []
+        with patch("amem.knowledge._extract", return_value=[]) as extract:
+            for _ in range(5):
+                reports.append(self.run_maintenance())
+        self.assertEqual([r["historical_claimed"] for r in reports], [4, 4, 4, 4, 1])
+        self.assertEqual(reports[3]["historical_daily_used"], 16)
+        self.assertEqual(reports[-1]["historical_daily_used"], 17)
+        self.assertEqual(reports[-1]["historical_pending"], 0)
+        self.assertTrue(all(r["historical_daily_remaining"] is None for r in reports))
+        self.assertTrue(all(r["historical_concurrency"] <= 2 for r in reports))
+        self.assertEqual(len({c.args[0] for c in extract.call_args_list}), 17)
 
     def test_round_and_daily_budget_limits_survive_multiple_runs(self):
         self.queue("old-1", "old-2", "old-3", "old-4", "old-5")
