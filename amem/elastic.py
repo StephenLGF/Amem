@@ -429,12 +429,16 @@ class _ElasticClient:
                     pass
         return documents
 
-    def upsert(self, documents: Iterable[dict[str, Any]]) -> None:
+    def upsert(self, documents: Iterable[dict[str, Any]], *, delete_ids: Iterable[str] = ()) -> None:
         if len(self._alias_indices()) != 1:
             raise ElasticError("ES alias is not provisioned; run index sync first")
         prepared = _prepare_documents(documents)
-        self._bulk(self.alias, [("index", item) for item in prepared])
-        self._refresh(self.alias)
+        operations: list[tuple[str, dict[str, Any]]] = [("index", item) for item in prepared]
+        for key in sorted(set(str(item) for item in delete_ids if item)):
+            operations.append(("delete", {"id": key}))
+        if operations:
+            self._bulk(self.alias, operations)
+            self._refresh(self.alias)
 
     def sync(self, documents: Iterable[dict[str, Any]]) -> dict[str, Any]:
         """Reconcile desired documents, including removals; retry safely later."""
@@ -606,9 +610,10 @@ def sync(documents: Iterable[dict[str, Any]], *, alias: str = _ALIAS) -> dict[st
     return _client(alias=alias).sync(documents)
 
 
-def upsert(documents: Iterable[dict[str, Any]], *, alias: str = _ALIAS) -> None:
-    """Append verified fragments to a provisioned alias without scanning/rebuilding."""
-    _client(alias=alias).upsert(documents)
+def upsert(documents: Iterable[dict[str, Any]], *, alias: str = _ALIAS,
+           delete_ids: Iterable[str] = ()) -> None:
+    """Append verified fragments and optionally retire superseded IDs on a provisioned alias."""
+    _client(alias=alias).upsert(documents, delete_ids=delete_ids)
 
 
 def search(query: str, *, project: str = "", tags: Iterable[str] = (), limit: int = 15,

@@ -566,12 +566,29 @@ def sync_paths(repo: Path, paths: Iterable[str]) -> int:
                 continue
             db.execute("""CREATE TABLE IF NOT EXISTS es_fragment_manifest (
                         document_id TEXT PRIMARY KEY, fragment_sha TEXT NOT NULL)""")
+            chunk_paths = paths[i:i + 20]
+            marks = ",".join("?" for _ in chunk_paths)
+            active_ids = {str(item["id"]) for item in documents}
+            stale_ids = [
+                row[0] for row in db.execute(
+                    f"""SELECT m.document_id FROM es_fragment_manifest m
+                        JOIN prepared_candidate c ON c.id=m.document_id
+                        WHERE c.source_path IN ({marks}) AND c.status='superseded'""",
+                    chunk_paths,
+                ) if row[0] not in active_ids
+            ]
+            if stale_ids:
+                smarks = ",".join("?" for _ in stale_ids)
+                db.execute(f"DELETE FROM es_fragment_manifest WHERE document_id IN ({smarks})", stale_ids)
             for item in documents:
                 item["source_day"] = db.execute("SELECT source_day FROM source WHERE path=?",
                                                 (item["path"],)).fetchone()[0]
             db.executemany("INSERT OR REPLACE INTO es_fragment_manifest VALUES (?,?)",
                            ((item["id"], _fragment_sha(item)) for item in documents))
-        elastic.upsert(documents, alias=_vault_alias(repo))
+        if stale_ids:
+            elastic.upsert(documents, alias=_vault_alias(repo), delete_ids=stale_ids)
+        else:
+            elastic.upsert(documents, alias=_vault_alias(repo))
         count += len(documents)
     return count
 

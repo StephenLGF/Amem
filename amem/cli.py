@@ -142,6 +142,7 @@ Agent 日常写入请优先使用：amem submit --file - （kind=learn，带 evi
 
 用法：
   amem distill list [--pending] [--project 项目] [--date YYYY-MM-DD] [--limit 20] [--offset 0] [--json]
+  amem distill requeue [--since YYYY-MM-DD] [--project 项目] [--path 相对路径] [--outdated-only] [--memory-repo DIR] [--json]
   amem distill SOURCE_ID [--memory-repo DIR] [--json]
   amem distill [--limit N] [--project 项目] [--memory-repo DIR] [--json]
   amem distill --status [--limit N] [--project 项目] [--json]  # 含失败队列与 failed
@@ -284,10 +285,12 @@ def _live_extraction_counts(repo: Path) -> tuple[int | None, int | None, int | N
         # A URI is required so mode=ro cannot create a missing database.
         uri = database.resolve().as_uri() + "?mode=ro"
         with closing(sqlite3.connect(uri, uri=True)) as connection:
+            cols = {r[1] for r in connection.execute("PRAGMA table_info(source)")}
+            queued = "(state='pending' OR redistill_requested=1)" if "redistill_requested" in cols else "state='pending'"
             row = connection.execute(
                 f"""
-                SELECT count(CASE WHEN state='pending' AND {_INGEST_PATH_SQL} THEN 1 END),
-                       count(CASE WHEN state='pending' AND NOT {_INGEST_PATH_SQL} THEN 1 END),
+                SELECT count(CASE WHEN {queued} AND {_INGEST_PATH_SQL} THEN 1 END),
+                       count(CASE WHEN {queued} AND NOT {_INGEST_PATH_SQL} THEN 1 END),
                        count(CASE WHEN state='awaiting_exam' THEN 1 END)
                 FROM source
                 """
@@ -520,9 +523,41 @@ def _cmd_distill_list(argv: list[str]) -> int:
     return 0
 
 
+def _cmd_distill_requeue(argv: list[str]) -> int:
+    from amem.knowledge import requeue_sources
+    from amem.store import resolve_memory_repo
+
+    parser = argparse.ArgumentParser(prog="amem distill requeue")
+    parser.add_argument("--memory-repo")
+    parser.add_argument("--since", default="", help="仅重排该日期及之后的来源（YYYY-MM-DD）")
+    parser.add_argument("--project", default="", help="仅重排指定项目")
+    parser.add_argument("--path", default="", help="仅重排指定相对路径")
+    parser.add_argument("--outdated-only", action="store_true",
+                        help="仅重排提炼版本落后于当前策略版本的来源")
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        result = requeue_sources(
+            resolve_memory_repo(args.memory_repo),
+            since=args.since,
+            project=args.project,
+            source_path=args.path,
+            outdated_only=args.outdated_only,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False))
+    else:
+        print(f"已重新入队 {result['requeued']} 份来源（目标提炼版本：{result['extractor_version']}）；存量检索数据保持可用，提炼完成后原子替换。")
+    return 0
+
+
 def _cmd_knowledge(command: str, argv: list[str]) -> int:
     if command == "distill" and argv[:1] == ["list"]:
         return _cmd_distill_list(argv[1:])
+    if command == "distill" and argv[:1] == ["requeue"]:
+        return _cmd_distill_requeue(argv[1:])
     from amem.knowledge import answer, distill, ingest_file, queue_status
     from amem.store import resolve_memory_repo
 

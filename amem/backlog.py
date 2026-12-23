@@ -327,14 +327,14 @@ def _claim(repo: Path, before: str, day: str, decision: CapacityDecision,
                 """SELECT s.* FROM source AS s
                    LEFT JOIN backlog_retry AS r ON r.path=s.path AND r.fingerprint=s.fingerprint
                    LEFT JOIN backlog_claim AS c ON c.path=s.path AND c.fingerprint=s.fingerprint
-                   WHERE s.state='pending' AND s.source_day<? AND s.attempts<?
-                     AND NOT EXISTS (SELECT 1 FROM fact f WHERE f.path=s.path)
+                   WHERE (s.state='pending' OR s.redistill_requested=1) AND s.source_day<? AND s.attempts<?
+                     AND (s.redistill_requested=1 OR NOT EXISTS (SELECT 1 FROM fact f WHERE f.path=s.path))
                      AND NOT (s.path GLOB 'sessions/inputs/*.md' AND s.path NOT GLOB 'sessions/inputs/*/*')
                      AND (r.path IS NULL OR r.retry_after<=?)
                      AND (c.path IS NULL OR c.claimed_at<=?)
                    ORDER BY CASE WHEN EXISTS(SELECT 1 FROM failure_queue_1 q WHERE q.path=s.path AND q.fingerprint=s.fingerprint) THEN 0
                                   WHEN EXISTS(SELECT 1 FROM failure_queue_2 q WHERE q.path=s.path AND q.fingerprint=s.fingerprint) THEN 1
-                                  ELSE 2 END,s.rowid ASC LIMIT ?""",
+                                  ELSE 2 END,(s.state='pending') DESC,s.rowid ASC LIMIT ?""",
                 (before, config.max_attempts, now if retry_cutoff is None else retry_cutoff, lease_started_before, limit),
             ).fetchall()
             for row in rows:

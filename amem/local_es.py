@@ -143,8 +143,8 @@ def for_repo(repo: Path, backend: Any) -> Any:
             return _LocalClient(profile["url"], alias=alias).sync(documents)
 
         @staticmethod
-        def upsert(documents, *, alias: str):
-            return _LocalClient(profile["url"], alias=alias).upsert(documents)
+        def upsert(documents, *, alias: str, delete_ids=()):
+            return _LocalClient(profile["url"], alias=alias).upsert(documents, delete_ids=delete_ids)
 
         @staticmethod
         def search(query: str, *, alias: str, **kwargs):

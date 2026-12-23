@@ -122,7 +122,8 @@ def _index(repo: Path):
             connection.execute("UPDATE source SET state='failed' WHERE state='pending' AND attempts>=3")
             connection.commit()
         columns = {row["name"] for row in connection.execute("PRAGMA table_info(source)")}
-        if "source_day" not in columns or "next_offset" not in columns:
+        if ("source_day" not in columns or "next_offset" not in columns
+                or "distilled_version" not in columns or "redistill_requested" not in columns):
             connection.execute("BEGIN IMMEDIATE")
             columns = {row["name"] for row in connection.execute("PRAGMA table_info(source)")}
             if "source_day" not in columns:
@@ -133,6 +134,10 @@ def _index(repo: Path):
                 ])
             if "next_offset" not in columns:
                 connection.execute("ALTER TABLE source ADD COLUMN next_offset INTEGER NOT NULL DEFAULT 0")
+            if "distilled_version" not in columns:
+                connection.execute("ALTER TABLE source ADD COLUMN distilled_version TEXT NOT NULL DEFAULT ''")
+            if "redistill_requested" not in columns:
+                connection.execute("ALTER TABLE source ADD COLUMN redistill_requested INTEGER NOT NULL DEFAULT 0")
             connection.commit()
         indexed = connection.execute("SELECT 1 FROM sqlite_master WHERE name='fact_fts'").fetchone()
         try:
@@ -1457,16 +1462,20 @@ def _commit_source_chunk(repo: Path, row: sqlite3.Row, facts: list[dict], *,
                          offset: int, next_offset: int, done: bool,
                          publish_mode: str | None = None) -> list[dict] | None:
     """Store model output and advance one checkpoint atomically."""
-    from amem.candidate_stage import has_prepared_source, stage_extracted
+    from amem.candidate_stage import (
+        CURRENT_EXTRACTOR_VERSION, _digest, _safe, has_prepared_source,
+        stage_extracted, supersede_older_candidates,
+    )
     with _index(repo) as db:
         db.execute("BEGIN IMMEDIATE")
         from amem.evolution import record_distill
         if (publish_mode or _publish_mode()) == "direct":
             existing = db.execute(
-                "SELECT fingerprint,state,next_offset FROM source WHERE path=?", (row["path"],)
+                "SELECT fingerprint,state,next_offset,redistill_requested FROM source WHERE path=?", (row["path"],)
             ).fetchone()
             if (not existing or existing["fingerprint"] != row["fingerprint"]
-                    or existing["state"] != "pending" or existing["next_offset"] != offset):
+                    or (existing["state"] != "pending" and not existing["redistill_requested"])
+                    or existing["next_offset"] != offset):
                 return None
             if offset == 0:
                 record_distill(db, repo, row)
@@ -1479,10 +1488,15 @@ def _commit_source_chunk(repo: Path, row: sqlite3.Row, facts: list[dict], *,
             working = _is_working_material(row["path"], repo)
             stored = []
             staged = []
+            kept_ids: set[str] = set()
             for fact in facts:
                 if working:
-                    if stage_extracted(db, row, fact):
+                    if stage_extracted(db, row, fact, extractor_version=CURRENT_EXTRACTOR_VERSION):
                         staged.append(fact)
+                        kept_ids.add(_digest([
+                            "distill", row["path"], row["fingerprint"], row["project"],
+                            _safe(fact["summary"]), _safe(fact["keywords"]), _safe(fact["evidence"]),
+                        ]))
                     continue
                 identity = fact["summary"].casefold()
                 if identity in known:
@@ -1495,11 +1509,22 @@ def _commit_source_chunk(repo: Path, row: sqlite3.Row, facts: list[dict], *,
                 )
                 known[identity] = saved.lastrowid
                 stored.append(fact)
+            if done and working and (staged or offset > 0):
+                supersede_older_candidates(
+                    db, row, keep_ids=kept_ids, extractor_version=CURRENT_EXTRACTOR_VERSION,
+                    single_chunk=(offset == 0),
+                )
+            next_direct_state = (
+                ("awaiting_exam" if working else "extracted") if done
+                else existing["state"]
+            )
             changed = db.execute(
-                """UPDATE source SET state=?,next_offset=?
-                   WHERE path=? AND fingerprint=? AND state='pending' AND next_offset=?""",
-                (("awaiting_exam" if working else "extracted") if done else "pending",
-                 next_offset, row["path"], row["fingerprint"], offset),
+                """UPDATE source SET state=?,next_offset=?,
+                       redistill_requested=CASE WHEN ? THEN 0 ELSE redistill_requested END,
+                       distilled_version=CASE WHEN ? THEN ? ELSE distilled_version END
+                   WHERE path=? AND fingerprint=? AND (state='pending' OR redistill_requested=1) AND next_offset=?""",
+                (next_direct_state, next_offset, int(done), int(done), CURRENT_EXTRACTOR_VERSION,
+                 row["path"], row["fingerprint"], offset),
             ).rowcount
             if changed != 1:
                 db.rollback()
@@ -1512,16 +1537,20 @@ def _commit_source_chunk(repo: Path, row: sqlite3.Row, facts: list[dict], *,
                 _record_distill_completion(db, repo, row)
             return stored or staged
         current = db.execute(
-            "SELECT fingerprint,state,next_offset,project FROM source WHERE path=?", (row["path"],),
+            "SELECT fingerprint,state,next_offset,project,distilled_version,redistill_requested FROM source WHERE path=?",
+            (row["path"],),
         ).fetchone()
         if (not current or current["fingerprint"] != row["fingerprint"]
                 or current["project"] != row["project"]
-                or current["state"] != "pending" or current["next_offset"] != offset):
+                or (current["state"] != "pending" and not current["redistill_requested"])
+                or current["next_offset"] != offset):
             return None
         if offset == 0:
             record_distill(db, repo, row)
-        # Never discard or make older formal facts visible with this draft write.
-        if db.execute("SELECT 1 FROM fact WHERE path=? LIMIT 1", (row["path"],)).fetchone():
+        # Never discard or make older formal facts visible with this draft write,
+        # unless this source is being explicitly re-distilled into prepared_candidate.
+        has_legacy_fact = db.execute("SELECT 1 FROM fact WHERE path=? LIMIT 1", (row["path"],)).fetchone()
+        if has_legacy_fact and not current["redistill_requested"] and current["distilled_version"] == CURRENT_EXTRACTOR_VERSION:
             return None
         # 冲突复核链路：相关事实进入 fact_review 等候判官裁定，不在此处直接丢弃。
         conflicts = _optional_conflicts()
@@ -1532,14 +1561,33 @@ def _commit_source_chunk(repo: Path, row: sqlite3.Row, facts: list[dict], *,
             if conflicts is not None and not conflicts.screen(db, row, fact):
                 continue
             screened.append(fact)
-        staged = [fact for fact in screened if stage_extracted(db, row, fact)]
-        next_state = "pending"
+        staged = []
+        kept_ids = set()
+        for fact in screened:
+            if stage_extracted(db, row, fact, extractor_version=CURRENT_EXTRACTOR_VERSION):
+                staged.append(fact)
+                kept_ids.add(_digest([
+                    "distill", row["path"], row["fingerprint"], row["project"],
+                    _safe(fact["summary"]), _safe(fact["keywords"]), _safe(fact["evidence"]),
+                ]))
+        if done and (staged or offset > 0):
+            supersede_older_candidates(
+                db, row, keep_ids=kept_ids, extractor_version=CURRENT_EXTRACTOR_VERSION,
+                single_chunk=(offset == 0),
+            )
+        next_state = current["state"]
         if done:
-            next_state = "awaiting_exam" if has_prepared_source(db, row) else "skipped"
+            if has_legacy_fact and current["state"] == "extracted":
+                next_state = "extracted"
+            else:
+                next_state = "awaiting_exam" if has_prepared_source(db, row) else "skipped"
         changed = db.execute(
-            """UPDATE source SET state=?,next_offset=?
-               WHERE path=? AND fingerprint=? AND state='pending' AND next_offset=?""",
-            (next_state, next_offset, row["path"], row["fingerprint"], offset),
+            """UPDATE source SET state=?,next_offset=?,
+                   redistill_requested=CASE WHEN ? THEN 0 ELSE redistill_requested END,
+                   distilled_version=CASE WHEN ? THEN ? ELSE distilled_version END
+               WHERE path=? AND fingerprint=? AND (state='pending' OR redistill_requested=1) AND next_offset=?""",
+            (next_state, next_offset, int(done), int(done), CURRENT_EXTRACTOR_VERSION,
+             row["path"], row["fingerprint"], offset),
         ).rowcount
         if changed != 1:
             db.rollback()
@@ -1723,6 +1771,59 @@ def _incremental_source_results(repo: Path, rows: list[sqlite3.Row], completion,
             yield future.result()
 
 
+def requeue_sources(
+    repo: Path, *, since: str = "", project: str = "", source_path: str = "",
+    outdated_only: bool = False,
+) -> dict:
+    """Safely re-queue sources for re-distillation without wiping existing searchable data."""
+    from amem.candidate_stage import CURRENT_EXTRACTOR_VERSION
+
+    if since:
+        since = date.fromisoformat(since).isoformat()
+    clauses = ["state IN ('awaiting_exam','extracted','failed')"]
+    params: list[object] = []
+    if since:
+        clauses.append("source_day>=?")
+        params.append(since)
+    if project:
+        clauses.append("project=?")
+        params.append(project)
+    if source_path:
+        clauses.append("path=?")
+        params.append(source_path)
+    if outdated_only:
+        clauses.append("distilled_version<>?")
+        params.append(CURRENT_EXTRACTOR_VERSION)
+    where = " AND ".join(clauses)
+    with _index(repo) as db:
+        db.execute("BEGIN IMMEDIATE")
+        paths = [row[0] for row in db.execute(f"SELECT path FROM source WHERE {where}", params)]
+        requeued = 0
+        if paths:
+            # Keep extracted/awaiting_exam states intact for zero-downtime blue-green re-distill;
+            # only failed sources transition back to pending.
+            requeued = db.execute(
+                f"""UPDATE source
+                    SET state=CASE WHEN state='failed' THEN 'pending' ELSE state END,
+                        redistill_requested=CASE WHEN state IN ('awaiting_exam','extracted') THEN 1 ELSE 0 END,
+                        attempts=0, next_offset=0
+                    WHERE {where}""",
+                params,
+            ).rowcount
+            for i in range(0, len(paths), 200):
+                chunk = paths[i:i + 200]
+                marks = ",".join("?" for _ in chunk)
+                db.execute(f"DELETE FROM retry_cooldown WHERE path IN ({marks})", chunk)
+    return {
+        "requeued": requeued,
+        "extractor_version": CURRENT_EXTRACTOR_VERSION,
+        "since": since,
+        "project": project,
+        "source_path": source_path,
+        "outdated_only": outdated_only,
+    }
+
+
 def distill(repo: Path, limit: int | None = 3, project: str = "", *,
             oldest: bool = False, include_details: bool = False,
             since: str = "", before: str = "", completion=None, concurrency: int = 1,
@@ -1742,13 +1843,16 @@ def distill(repo: Path, limit: int | None = 3, project: str = "", *,
     order = "ASC" if oldest else "DESC"
     with _index(repo) as db:
         rows = db.execute(
-            f"""SELECT * FROM source WHERE state='pending' AND attempts<3 AND (?='' OR project=?)
+            f"""SELECT * FROM source WHERE (state='pending' OR redistill_requested=1) AND attempts<3 AND (?='' OR project=?)
                 AND source_day>=? AND (?='' OR source_day<?) AND (?='' OR path=?)
                 AND (?='' OR fingerprint=?) AND {scope}
                 ORDER BY (path GLOB 'sessions/inputs/high-*.md' AND attempts<2) DESC,
+                         (state='pending' AND path GLOB 'sessions/inputs/*.md' AND path NOT GLOB 'sessions/inputs/*/*' AND distilled_version='') DESC,
                          CASE WHEN EXISTS(SELECT 1 FROM failure_queue_1 q WHERE q.path=source.path AND q.fingerprint=source.fingerprint) THEN 0
                               WHEN EXISTS(SELECT 1 FROM failure_queue_2 q WHERE q.path=source.path AND q.fingerprint=source.fingerprint) THEN 1
                               ELSE 2 END,
+                         (state='pending') DESC,
+                         (path GLOB 'sessions/inputs/*.md' AND path NOT GLOB 'sessions/inputs/*/*') DESC,
                          rowid {order} LIMIT ?""",
             (project, project, since, before, before, source_path, source_path, expected_fingerprint, expected_fingerprint,
              -1 if limit is None else limit),

@@ -10,6 +10,7 @@ from pathlib import Path
 from amem.redact import redact_text
 
 AWAITING_EXAM = "awaiting_exam"
+CURRENT_EXTRACTOR_VERSION = "v2-paragraph-tags"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS prepared_candidate (
@@ -24,7 +25,8 @@ CREATE TABLE IF NOT EXISTS prepared_candidate (
     evidence TEXT NOT NULL,
     payload TEXT NOT NULL DEFAULT '{}',
     status TEXT NOT NULL DEFAULT 'awaiting_exam',
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    extractor_version TEXT NOT NULL DEFAULT ''
 )
 """
 
@@ -81,6 +83,9 @@ END;
 
 def ensure_schema(db: sqlite3.Connection) -> None:
     db.execute(SCHEMA)
+    columns = {row[1] for row in db.execute("PRAGMA table_info(prepared_candidate)")}
+    if "extractor_version" not in columns:
+        db.execute("ALTER TABLE prepared_candidate ADD COLUMN extractor_version TEXT NOT NULL DEFAULT ''")
     db.execute(
         "CREATE INDEX IF NOT EXISTS prepared_source "
         "ON prepared_candidate(source_path,fingerprint,project,status)"
@@ -149,26 +154,85 @@ def stage_submission(repo: Path, normalized: dict) -> dict:
             "formal_written": False, "candidate_status": current, "candidate_inserted": bool(added)}
 
 
-def stage_extracted(db: sqlite3.Connection, row, fact: dict) -> bool:
+def _merge_keywords(existing: str, incoming: str) -> str:
+    merged: list[str] = []
+    seen: set[str] = set()
+    for token in (existing + " " + incoming).split():
+        key = token.casefold()
+        if key not in seen:
+            seen.add(key)
+            merged.append(token)
+    return " ".join(merged)
+
+
+def stage_extracted(db: sqlite3.Connection, row, fact: dict, *,
+                    extractor_version: str = CURRENT_EXTRACTOR_VERSION) -> bool:
     """Called under the worker transaction; never indexes or publishes a model result."""
     p, fp, project = (row[key] for key in ("path", "fingerprint", "project"))
     summary, keywords, evidence = (_safe(fact.get(key, "")) for key in ("summary", "keywords", "evidence"))
     if not all(isinstance(v, str) for v in (summary, keywords, evidence)) or not summary.strip() or not evidence.strip():
         raise ValueError("候选需要非空结论和原文引文")
     ensure_schema(db)
+    # Protect already promoted/certified candidates on the same verbatim evidence:
+    # keep their promoted status and merge richer tags instead of overwriting.
+    promoted = db.execute(
+        """SELECT id, keywords FROM prepared_candidate
+           WHERE origin='distill' AND source_path=? AND fingerprint=? AND project=?
+             AND evidence=? AND status IN ('promoted','admitted') LIMIT 1""",
+        (p, fp, project, evidence),
+    ).fetchone()
+    if promoted is not None:
+        merged = _merge_keywords(promoted[1] or "", keywords)
+        if merged != (promoted[1] or ""):
+            db.execute(
+                "UPDATE prepared_candidate SET keywords=?, extractor_version=? WHERE id=?",
+                (merged, extractor_version, promoted[0]),
+            )
+        return False
     identity = _digest(["distill", p, fp, project, summary.casefold()])
     candidate_id = _digest(["distill", p, fp, project, summary, keywords, evidence])
     db.execute(
         """INSERT OR IGNORE INTO prepared_candidate
-            (id,origin,identity_key,source_path,fingerprint,project,summary,keywords,evidence,status,created_at)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+            (id,origin,identity_key,source_path,fingerprint,project,summary,keywords,evidence,status,created_at,extractor_version)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
         (candidate_id, "distill", identity, p, fp, project, summary, keywords, evidence,
-         AWAITING_EXAM, datetime.now().astimezone().isoformat(timespec="seconds")),
+         AWAITING_EXAM, datetime.now().astimezone().isoformat(timespec="seconds"), extractor_version),
+    )
+    db.execute(
+        "UPDATE prepared_candidate SET extractor_version=? WHERE id=? AND status=?",
+        (extractor_version, candidate_id, AWAITING_EXAM),
     )
     from amem.evolution import stage
     stage(db, candidate_id, row, fact)
     return db.execute("SELECT 1 FROM prepared_candidate WHERE id=? AND status=?",
                       (candidate_id, AWAITING_EXAM)).fetchone() is not None
+
+
+def supersede_older_candidates(
+    db: sqlite3.Connection, row, *,
+    keep_ids: set[str] | None = None,
+    extractor_version: str = CURRENT_EXTRACTOR_VERSION,
+    single_chunk: bool = False,
+) -> int:
+    """Atomically retire superseded awaiting_exam candidates when a re-distill finishes."""
+    ensure_schema(db)
+    p, fp, project = (row[key] for key in ("path", "fingerprint", "project"))
+    if single_chunk and keep_ids is not None:
+        if keep_ids:
+            marks = ",".join("?" for _ in keep_ids)
+            return db.execute(
+                f"""UPDATE prepared_candidate SET status='superseded'
+                    WHERE origin='distill' AND source_path=? AND fingerprint=? AND project=?
+                      AND status=? AND id NOT IN ({marks})""",
+                (p, fp, project, AWAITING_EXAM, *sorted(keep_ids)),
+            ).rowcount
+        return 0
+    return db.execute(
+        """UPDATE prepared_candidate SET status='superseded'
+           WHERE origin='distill' AND source_path=? AND fingerprint=? AND project=?
+             AND status=? AND extractor_version<>?""",
+        (p, fp, project, AWAITING_EXAM, extractor_version),
+    ).rowcount
 
 
 def has_prepared_source(db: sqlite3.Connection, row) -> bool:
