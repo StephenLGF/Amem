@@ -753,7 +753,7 @@ def promote_note(
 # Chinese questions rarely contain spaces, so exact substring matching misses them.
 # These are generic question/function words only: never business names or aliases.
 _QUERY_FILLERS = (
-    "我之前", "我们之前", "我上次", "我们上次", "以前", "之前", "上次", "当时", "后来",
+    "其他页面", "明显差距", "我之前", "我们之前", "我上次", "我们上次", "以前", "之前", "上次", "当时", "后来",
     "最近", "现在", "目前", "请问", "请帮我", "帮我", "帮忙", "麻烦", "我想", "想知道",
     "告诉我", "想问", "问一下", "是怎么", "怎么", "怎样", "如何", "为什么", "是什么",
     "什么", "哪些", "哪个", "有没有", "是否", "能否", "可以", "做过", "干过", "弄过",
@@ -1016,9 +1016,25 @@ def _formal_search_rows(repo: Path, query: str, project: str, limit: int) -> lis
         return []
 
 
+def _evaluation_echo(query, item):
+    if re.search(r"amem|自考|评测|召回率|检索效果", query, re.I):
+        return False
+    text = " ".join(str(item.get(k) or "") for k in ("entry", "summary", "quote", "evidence"))
+    return bool(re.search(r"唯一未通过的问题是|自考.{0,24}未过题|amem search.{0,180}(?:未返回|可命中|返回空结果)|retrieval_queries\.json", text, re.I))
+
+
+_WORK_ITEM = re.compile(r"(?:\bPR|工单|任务号|issue)\s*#?(\d{3,})(?!\d)", re.I)
+
+
+def _blend_query(query):
+    return bool(re.search(r"为什么|为何|怎么|如何|[？?]", query) or _WORK_ITEM.search(query))
+
+
 def _answer_hits(hits):
     """Avoid treating a restatement of a question as its answer."""
     return [hit for hit in hits if not re.fullmatch(
+        r"[^。！？!?\n]{1,160}(?:为什么|为何)[？?。]?", str(hit.get("quote") or "").strip())
+        and not re.fullmatch(
         r"(?:用户|提问者)(?:询问|提问|问到|想知道)[^。；]{0,200}(?:是否|怎么|如何|吗|[?？])[^。；]*(?:；[^。]*未见[^。]*证据)?[。]?",
         hit.get("entry", ""))]
 
@@ -1055,6 +1071,9 @@ def search_memory(
     source_limit = max(limit, 12)
     results: list[dict[str, Any]] = []
 
+    blend = norm_scope == "all" and not (source_day or wanted_tags) and _blend_query(raw_query)
+    primary = []
+    identifiers = _WORK_ITEM.findall(raw_query) if blend else []
     formal_scope = (limit and include_formal and (raw_query or wanted_tags)
                     and norm_scope in {"all", "memory"} and (not ws_filter or project))
     if source_day and norm_scope not in {"all", "memory"}:
@@ -1064,11 +1083,13 @@ def search_memory(
 
         filters = dict(project=project, tags=wanted_tags, source_day=source_day, limit=limit)
         ranked_hits = search_ranked_index(repo, raw_query, **filters)
-        ranked_hits = _answer_hits(ranked_hits)
+        ranked_hits = [h for h in _answer_hits(ranked_hits) if not _evaluation_echo(raw_query, h)]
         if not ranked_hits:
             ranked_hits = search_ranked_local(repo, raw_query, **filters)
-            ranked_hits = _answer_hits(ranked_hits)
-        if ranked_hits or source_day:
+            ranked_hits = [h for h in _answer_hits(ranked_hits) if not _evaluation_echo(raw_query, h)]
+        if blend:
+            primary = ranked_hits
+        elif ranked_hits or source_day:
             return {"scope": norm_scope, "memory_repo": str(repo), "count": len(ranked_hits),
                     "entries": [{"kind": "fact", **item} for item in ranked_hits]}
     if source_day:
@@ -1077,8 +1098,10 @@ def search_memory(
         from amem.index_service import search_indexed
 
         remote = search_indexed(repo, raw_query, project=project, tags=wanted_tags, limit=limit)
-        remote = _answer_hits(remote)
-        if remote:
+        remote = [h for h in _answer_hits(remote) if not _evaluation_echo(raw_query, h)]
+        if blend:
+            primary = remote
+        elif remote:
             return {"scope": norm_scope, "memory_repo": str(repo), "count": len(remote),
                     "entries": [{"kind": "fact", **item} for item in remote]}
 
@@ -1092,10 +1115,20 @@ def search_memory(
         item: dict[str, Any] = {"kind": kind, "source": source, "entry": entry, "path": path}
         if extra:
             item.update(extra)
+        if raw_query and _evaluation_echo(raw_query, item):
+            return
+        if identifiers and not any(re.search(r"(?<![0-9])" + n + r"(?![0-9])",
+                                             entry + " " + str(item.get("quote") or "")) for n in identifiers):
+            return
         item["_score"] = score
         item["_rank_score"] = score + (_KIND_BOOST.get(kind, 0.0) if raw_query else 0.0)
         if kind != "fact" and len(terms) >= 2 and raw_query.casefold() in entry.casefold():
             item["_rank_score"] += 0.4
+        if identifiers and kind == "daily" and any(
+                re.search(r"(?:pull_requests/|\bPR\s*#?)" + n + r"\b", entry, re.I) for n in identifiers):
+            item["_rank_score"] += 0.55
+        if blend and kind == "history" and _lexical_match_score(entry, fallback_terms):
+            item["_rank_score"] += 0.12
         item["_order"] = len(results)
         results.append(item)
 
@@ -1231,6 +1264,12 @@ def search_memory(
                     score = _lexical_match_score(haystack, fallback_terms)
                     if score <= 0:
                         continue
+                if (blend and raw_query in body and not _lexical_match_score(stripped, fallback_terms)
+                        and not _answer_hits([{"quote": raw_query}])):
+                    # The title concerns a different turn and the match repeats the question.
+                    if evidence_only_docs:
+                        continue
+                    score = min(score, 0.45)
                 add(
                     "history",
                     match.group(1) if match else "history/INDEX.md",
@@ -1282,13 +1321,13 @@ def search_memory(
     if not wanted_tags and limit and (terms or not raw_query):
         collect(exact=True)
     # Only fall back when nothing matched precisely, so normal exact queries keep their behavior.
-    if not wanted_tags and limit and not results and fallback_terms:
+    if not wanted_tags and limit and (not results or blend) and fallback_terms:
         collect(exact=False)
 
     if limit and include_formal and (raw_query or wanted_tags) and norm_scope in {"all", "memory"} and (not ws_filter or project):
         from amem.index_service import search_formal
 
-        indexed = search_formal(
+        indexed = primary or search_formal(
             repo, raw_query, project=project, tags=wanted_tags, limit=source_limit, use_index=False,
         )
         # No sealed ES excerpt was accepted. Use local verified evidence, then
@@ -1304,9 +1343,16 @@ def search_memory(
                 fields["score"] = 0.0
                 fields["question_only"] = True
             add("fact", fields.pop("source"), fields.pop("entry"), fields.pop("path"),
-                fields.pop("score"), fields)
+                min(1.0, fields.pop("score")) if blend else fields.pop("score"), fields)
 
     if raw_query and results:
+        if blend:
+            unique = {}
+            for row in results:
+                key = (row["source"], row["entry"], row.get("quote"))
+                if key not in unique or row["_rank_score"] > unique[key]["_rank_score"]:
+                    unique[key] = row
+            results = list(unique.values())
         selected = _rank_search_results(results, limit)
     else:
         selected = results[:limit]

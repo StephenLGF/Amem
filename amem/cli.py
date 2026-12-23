@@ -18,6 +18,7 @@ from amem.store import (
     remember_fact,
     search_memory,
 )
+from amem.usage_metrics import ENTRY_CLI_ASK, ENTRY_CLI_SEARCH
 
 # USAGE 由文件末尾的命令表渲染生成（见 _render_usage），帮助与分发保持同源。
 
@@ -175,7 +176,7 @@ Agent 日常写入请优先使用：amem submit --file - （kind=learn，带 evi
 
 用法：
   amem ask "问题" [--keywords 关键词] [--project 项目] [--tag 标签 ...] [--llm | --no-llm]
-           [--repo 代码仓 | --doc 文档] [--json]
+           [--repo 代码仓 | --doc 文档] [--no-history] [--json]
 
 说明：
   - 未给开关时：已配置模型则让模型自主检索并作答，未配置模型则退回本地检索
@@ -184,21 +185,24 @@ Agent 日常写入请优先使用：amem submit --file - （kind=learn，带 evi
   - --repo 绝对本地 Git 根目录：只读受控代码；--doc 需求或设计文档：只读一篇飞书/Lark 文档
   - 旧 commit/branch/pr/pr-repo/card/profile 参数仅兼容解析，不查 PR、卡片或远端历史
   - 一般问题的本地检索模式只列证据；日报仍可本地摘要
+  - --no-history 不记录本次查询及用量计数；AMEM_NO_SEARCH_HISTORY=1 全局停用
 """,
     "chat": """amem chat - 多轮只读问答，可在缺证时读指定代码或需求/设计文档，不自动入库
 
 用法：
-  amem chat [--project 项目] [--limit N] [--memory-repo DIR] [--repo 代码仓 | --doc 文档] [--no-llm] [--json]
+  amem chat [--project 项目] [--limit N] [--memory-repo DIR] [--repo 代码仓 | --doc 文档]
+            [--no-llm] [--no-history] [--json]
 
-默认使用已配置模型回答，包括日报。--no-llm 仅做本地检索和摘要。
+默认使用已配置模型回答，包括日报。--no-llm 仅做本地检索和摘要；--no-history 不记录用量计数。
 """,
-    "status": """amem status - 只读查看归档同步与知识整理运行状态
+    "status": """amem status - 只读查看归档同步、知识整理与近七天检索用量状态
 
 用法：
   amem status [--memory-repo DIR] [--json]
 
 说明：
   - 读取本机归档/整理状态，并以只读 SQLite 实时计算待提炼数量
+  - 近七天跨入口聚合只含调用次数、命中数和入口，不含查询、原文或路径
   - 状态或索引不可用时对应字段为 null；不初始化数据库、不联网、不调用模型
 """,
     "mcp": """amem mcp - 启动独立 stdio MCP Server（挂载到 Antigravity / Codex / Claude / DSH）
@@ -322,8 +326,17 @@ def _cmd_status(argv: list[str]) -> int:
         parser.error("--since / --expected-agents 需要 --pipeline")
     repo = resolve_memory_repo(args.memory_repo)
     from amem.query_history import usage
+    from amem.usage_metrics import usage as search_usage
+    from amem.health import distill_window
     result = read_status(repo)
+    window = distill_window(repo)
+    if window:
+        result["distill_7d"] = window
     result["cli_usage_7d"] = usage(repo)
+    cross_entry_usage = search_usage(repo)
+    # Preserve the legacy empty-status JSON shape until a metrics table exists.
+    if cross_entry_usage is not None:
+        result["search_usage_7d"] = cross_entry_usage
     base = result["extraction"]
     maintenance = _maintenance_summary()
     daily, historical, awaiting_exam = _live_extraction_counts(repo)
@@ -347,10 +360,25 @@ def _cmd_status(argv: list[str]) -> int:
     counts = result["cli_usage_7d"]
     if counts is not None:
         print(f"近七天本机 CLI 留存查询 {counts['queries']} 次，其中 {counts['with_hits']} 次有检索结果")
+    search_counts = result.get("search_usage_7d")
+    if isinstance(search_counts, dict):
+        print(f"近七天跨入口检索 {search_counts['total_calls']} 次，"
+              f"共命中 {search_counts['total_hits']} 条")
+        entry_summary = "、".join(
+            f"{name} {row['calls']} 次/{row['hits']} 条"
+            for name, row in search_counts["by_entrypoint"].items() if row["calls"]
+        )
+        if entry_summary:
+            print(f"  入口：{entry_summary}")
     print("归档同步：")
     print(f"  最后成功：{display(archive['last_success'])}")
     print(f"  清洗后端：{display(archive['cleanup_backend'])}")
     print("知识整理：")
+    if window:
+        for key, label in (("attempts", "尝试"), ("latest_by_source", "来源最近结果")):
+            stats = window[key]
+            print(f"  七天{label} {sum(stats.values())}，产生候选 {stats.get('staged', 0)}，"
+                  f"无事实 {stats.get('no_fact', 0)}，失败 {stats.get('error', 0)}")
     print(f"  提炼后端：{display(extraction['distill_backend'])}")
     print(f"  维护范围：{display(extraction['scope'])}")
     print(f"  最近完成：{display(extraction['completed_at'])}")
@@ -562,8 +590,11 @@ def _cmd_knowledge(command: str, argv: list[str]) -> int:
         from amem.query_history import record
 
         evidence = result.get("evidence")
+        hits = len(evidence) if isinstance(evidence, list) else 0
         record(repo, command="ask", query=args.query, project=args.project,
-               hits=len(evidence) if isinstance(evidence, list) else 0, disabled=args.no_history)
+               hits=hits, disabled=args.no_history)
+        from amem.usage_metrics import record as record_usage
+        record_usage(repo, entrypoint=ENTRY_CLI_ASK, hits=hits, disabled=args.no_history)
     print(json.dumps(result, ensure_ascii=False, indent=None if args.json else 2))
     return 0
 
@@ -821,6 +852,9 @@ def _cmd_search(argv: list[str]) -> int:
         p.error(str(exc))
     record(res["memory_repo"], command="search", query=" ".join(a.query), project=a.workspace,
            scope=res["scope"], hits=res["count"], disabled=a.no_history)
+    from amem.usage_metrics import record as record_usage
+    record_usage(res["memory_repo"], entrypoint=ENTRY_CLI_SEARCH,
+                 hits=res["count"], disabled=a.no_history)
     if a.json:
         print(json.dumps(res, ensure_ascii=False))
     else:

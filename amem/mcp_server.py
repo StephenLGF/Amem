@@ -4,12 +4,20 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import re
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any, TextIO
 
 from amem import __version__
 from amem.history import ALL_SOURCES, sync_history
+from amem.usage_metrics import (
+    ENTRY_MCP_QUERY,
+    ENTRY_MCP_SEARCH,
+    record as record_usage,
+)
 from amem.store import (
     daily_note_path,
     log_daily_progress,
@@ -21,6 +29,45 @@ from amem.store import (
 from amem.submission import SUBMISSION_SCHEMA, SubmissionError, submit_memory
 
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
+_BUILD_COMMIT = re.compile(r"[0-9a-f]{7,64}\Z", re.IGNORECASE)
+
+
+def _build_commit() -> str | None:
+    """Read a stamped commit or the running source checkout's exact HEAD."""
+    stamped = os.environ.get("AMEM_BUILD_COMMIT", "").strip()
+    if _BUILD_COMMIT.fullmatch(stamped):
+        return stamped.casefold()
+    root = Path(__file__).resolve().parent.parent
+    try:
+        metadata = json.loads((root / ".release-source.json").read_text(encoding="utf-8"))
+        commit = metadata.get("commit") if isinstance(metadata, dict) else None
+        if isinstance(commit, str) and _BUILD_COMMIT.fullmatch(commit):
+            return commit.casefold()
+    except (OSError, ValueError):
+        pass
+    try:
+        completed = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "HEAD"],
+            capture_output=True, text=True, timeout=2, check=False,
+            env={key: value for key, value in os.environ.items()
+                 if not key.startswith("GIT_")},
+        )
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    candidate = completed.stdout.strip()
+    if completed.returncode == 0 and _BUILD_COMMIT.fullmatch(candidate):
+        return candidate.casefold()
+    return None
+
+
+def build_info() -> dict[str, Any]:
+    """Return only non-sensitive facts about the running program."""
+    return {
+        "name": "amem",
+        "version": __version__,
+        "build_commit": _build_commit(),
+    }
+
 
 SERVER_INSTRUCTIONS = (
     "Personal external memory (exocortex) in Obsidian (~/agent-memory) shared across Antigravity, Codex, Claude Code, and DSH. "
@@ -46,6 +93,17 @@ SERVER_INSTRUCTIONS = (
 )
 
 TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "amem_info",
+        "description": (
+            "Return the actual running amem program version and build commit. "
+            "Lightweight, local, read-only, and free of paths or environment values."
+        ),
+        "inputSchema": {
+            "type": "object", "properties": {}, "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
+    },
     {
         "name": "memory_submit",
         "description": (
@@ -309,6 +367,8 @@ TOOLS: list[dict[str, Any]] = [
 
 def call_tool(name: str, arguments: dict[str, Any] | None, memory_repo: Path) -> tuple[dict[str, Any], bool]:
     args = arguments if isinstance(arguments, dict) else {}
+    if name in {"amem_info", "server_info"}:
+        return build_info(), False
     if name == "memory_submit":
         try:
             return submit_memory(args, memory_repo=memory_repo), False
@@ -322,7 +382,7 @@ def call_tool(name: str, arguments: dict[str, Any] | None, memory_repo: Path) ->
             raise ValueError("limit 必须是正整数")
         from amem.index_service import normalize_tags
 
-        return search_memory(
+        result = search_memory(
             query=str(args.get("query") or ""),
             workspace=str(args.get("workspace") or ""),
             scope=str(args.get("scope") or "all"),
@@ -331,7 +391,13 @@ def call_tool(name: str, arguments: dict[str, Any] | None, memory_repo: Path) ->
             tags=normalize_tags(args.get("tags", ())),
             ranked=True,
             source_day=args.get("date", ""),
-        ), False
+        )
+        entries = result.get("entries")
+        record_usage(
+            memory_repo, entrypoint=ENTRY_MCP_SEARCH,
+            hits=result.get("count", len(entries) if isinstance(entries, list) else 0),
+        )
+        return result, False
     if name == "memory_query":
         from amem.index_service import normalize_tags
         from amem.knowledge import answer
@@ -343,13 +409,19 @@ def call_tool(name: str, arguments: dict[str, Any] | None, memory_repo: Path) ->
         if type(limit) is not int or not 1 <= limit <= 30:
             raise ValueError("limit 取值 1–30")
         use_model = args.get("use_model", False) is True
-        return answer(
+        result = answer(
             query, repo=memory_repo, keywords=str(args.get("keywords") or ""),
             project=str(args.get("project") or ""), limit=limit,
             use_model=use_model, prefer_local_daily=True, auto_acquire=False,
             code_repo=str(args.get("repo") or ""), document=str(args.get("document") or ""),
             tags=normalize_tags(args.get("tags", ())),
-        ), False
+        )
+        evidence = result.get("evidence")
+        record_usage(
+            memory_repo, entrypoint=ENTRY_MCP_QUERY,
+            hits=len(evidence) if isinstance(evidence, list) else 0,
+        )
+        return result, False
     if name == "memory_save":
         from amem.candidate_stage import stage_legacy_note
         return stage_legacy_note(
@@ -471,7 +543,8 @@ def handle_message(message: dict[str, Any], memory_repo: Path) -> dict[str, Any]
             "result": {
                 "protocolVersion": protocol,
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "amem", "version": __version__},
+                "serverInfo": {"name": "amem", "version": __version__,
+                               "buildCommit": _build_commit()},
                 "instructions": SERVER_INSTRUCTIONS,
             },
         }
@@ -479,7 +552,10 @@ def handle_message(message: dict[str, Any], memory_repo: Path) -> dict[str, Any]
         return {"jsonrpc": "2.0", "id": msg_id, "result": {}}
     if method == "tools/list":
         return {"jsonrpc": "2.0", "id": msg_id, "result": {
-            "tools": [tool for tool in TOOLS if tool["name"] != "history_sync"],
+            "tools": [
+                tool for tool in TOOLS
+                if tool["name"] not in {"history_sync", "amem_info"}
+            ],
         }}
     if method == "tools/call":
         tool_name = params.get("name")

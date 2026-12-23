@@ -87,6 +87,14 @@ def _document_identity(document: dict[str, Any]) -> tuple[str, str, str] | None:
     return str(ident), path, fingerprint
 
 
+def index_project(value):
+    """Normalize temporary worktree names only in the search projection."""
+    if not value or value == "openclaw-couldn-t-finish-this-request" or re.fullmatch(
+            r"(?=[a-f0-9]*[0-9])[a-f0-9]{8}|h[0-9]{3}(?:-h[0-9]{3})*", value, re.I):
+        return "unclassified"
+    return value
+
+
 def _candidate_documents(db, repo, *, document_ids=None, project="", paths=()):
     """Verified excerpts awaiting certification are ordinary searchable evidence."""
     if not _module("evidence")._has_table(db, "prepared_candidate"):
@@ -133,7 +141,7 @@ def _candidate_documents(db, repo, *, document_ids=None, project="", paths=()):
         if identity in seen:
             continue
         seen.add(identity)
-        yield {"id": identifier, "path": path, "project": group, "summary": summary,
+        yield {"id": identifier, "path": path, "project": index_project(group), "summary": summary,
                "tags": evidence._legacy_keywords(keywords) or [], "quote": quote, "dimension": "distill",
                "version": fp, "fingerprint": fp, "start": located[1], "end": located[2],
                "knowledge_id": identifier}
@@ -142,10 +150,12 @@ def _candidate_documents(db, repo, *, document_ids=None, project="", paths=()):
 def _unified_documents(db, repo, *, document_ids=None, project=""):
     evidence = _module("evidence")
     # Preserve published document identities; do not add the same excerpt twice.
-    current = list(evidence.documents(db, repo, document_ids=document_ids, project=project))
+    raw_project = "" if project == "unclassified" else project
+    current = [dict(row, project=index_project(row["project"]))
+               for row in evidence.documents(db, repo, document_ids=document_ids, project=raw_project)]
     occupied = {(x["project"], x["path"], x["fingerprint"], x["quote"]) for x in current}
     yield from current
-    for item in _candidate_documents(db, repo, document_ids=document_ids, project=project):
+    for item in _candidate_documents(db, repo, document_ids=document_ids, project=raw_project):
         key = (item["project"], item["path"], item["fingerprint"], item["quote"])
         if key not in occupied:
             occupied.add(key)
@@ -265,7 +275,7 @@ def _sealed_fragments(db: sqlite3.Connection, repo: Path, identifiers: tuple[str
               AND NOT EXISTS (SELECT 1 FROM evaluation_skip x
                 WHERE x.path=s.path AND x.fingerprint=s.fingerprint)
               {isolation}"""
-    sealed = {row[0]: tuple(row[1:]) for row in db.execute(sql, identifiers)}
+    sealed = {row[0]: (*row[1:4], index_project(row[4]), row[5]) for row in db.execute(sql, identifiers)}
     pending = tuple(i for i in identifiers if i not in sealed)
     if pending:
         manifest = dict(db.execute("SELECT document_id,fragment_sha FROM es_fragment_manifest WHERE document_id IN (" +

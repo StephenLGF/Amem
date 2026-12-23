@@ -70,3 +70,34 @@ def read_status(memory_repo: Path) -> dict[str, dict[str, str | int | None]]:
             "error_count": _error_count(maintenance.get("errors")),
         },
     }
+
+
+def distill_window(repo: Path, days: int = 7) -> dict | None:
+    """Separate attempts (including retries) from the latest observed source outcome."""
+    from collections import Counter
+    from datetime import datetime, timedelta
+
+    now = datetime.now().astimezone()
+    start = now - timedelta(days=days)
+    attempts = Counter()
+    latest = {}
+    try:
+        with (repo / ".amem" / "distill-observations.jsonl").open(encoding="utf-8", errors="replace") as stream:
+            for line in stream:
+                try:
+                    event = json.loads(line)
+                    at = datetime.fromisoformat(event["at"])
+                    source, state = event["source_id"], event["outcome"]
+                    if not isinstance(source, str) or not source or state not in ("staged", "no_fact", "error"):
+                        continue
+                    if start <= at <= now:
+                        attempts[state] += 1
+                        if source not in latest or latest[source][0] <= at:
+                            latest[source] = at, state
+                except (KeyError, TypeError, ValueError):
+                    continue
+    except OSError:
+        return None
+    if not attempts:
+        return None
+    return {"attempts": dict(attempts), "latest_by_source": dict(Counter(s for _, s in latest.values()))}

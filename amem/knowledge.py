@@ -2383,7 +2383,10 @@ def _prepared_answer(repo: Path, query: str, keywords: str, project: str, limit:
     terms = keywords or query
     if any(row.get("ok") for row in live):
         return None
-    matches = find_prepared(repo, terms, project, limit)
+    from amem.store import _blend_query, _evaluation_echo
+    matches = [m for m in find_prepared(repo, terms, project, limit) if not _evaluation_echo(terms, m)]
+    if matches and _blend_query(terms) and _search_evidence(repo, terms, project, limit, "daily"):
+        return None
     if not matches:
         return None
     if any(_search_evidence(repo, terms, project, limit, scope) for scope in ("memory", "docs")):
@@ -2494,10 +2497,12 @@ def answer(query: str, *, repo: Path, keywords: str = "", project: str = "",
         errors.append(str(exc))
 
     indexed_rows = []
-    if day is None:
+    from amem.store import _blend_query, _evaluation_echo, _answer_hits
+    if day is None and not _blend_query(keywords or query):
         from amem.index_service import search_indexed
         indexed_rows = search_indexed(repo, keywords or query, project=project_slug(project),
                                       tags=tags, limit=limit)
+        indexed_rows = [h for h in _answer_hits(indexed_rows) if not _evaluation_echo(keywords or query, h)]
     if day is None and not indexed_rows:
         prepared = _prepared_answer(repo, query, keywords, project, limit, live, errors, tags=tags)
         if prepared is not None:

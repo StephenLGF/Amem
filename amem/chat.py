@@ -12,6 +12,7 @@ from typing import TextIO
 from amem.knowledge import answer
 from amem.redact import redact_text
 from amem.store import resolve_memory_repo
+from amem.usage_metrics import ENTRY_CHAT, record as record_usage
 
 HELP = "/reset 清除当前对话，/exit 退出，/help 查看命令"
 
@@ -47,7 +48,8 @@ def _render(result: dict, output: TextIO) -> None:
 
 def converse(*, repo: Path, project: str, limit: int, stream: TextIO, output: TextIO,
              interactive: bool = False, json_output: bool = False, use_model: bool = True,
-             prefer_local_daily: bool = False, code_repo: str = "", document: str = "") -> None:
+             prefer_local_daily: bool = False, code_repo: str = "", document: str = "",
+             record_history: bool = True) -> None:
     turns: deque[dict[str, str]] = deque(maxlen=6)
     if interactive and not json_output:
         print("amem 对话 · " + HELP, file=output)
@@ -74,6 +76,10 @@ def converse(*, repo: Path, project: str, limit: int, stream: TextIO, output: Te
         result = answer(question, repo=repo, project=project, limit=limit, context=list(turns),
                         use_model=use_model, prefer_local_daily=prefer_local_daily, auto_acquire=False,
                         code_repo=code_repo, document=document, user_supplied_source=True)
+        evidence = result.get("evidence")
+        record_usage(repo, entrypoint=ENTRY_CHAT,
+                     hits=len(evidence) if isinstance(evidence, list) else 0,
+                     disabled=not record_history)
         turns.append({"question": redact_text(question)[:1200], "answer": result.get("answer", "")[:1200]})
         if json_output:
             print(json.dumps(result, ensure_ascii=False), file=output)
@@ -88,6 +94,7 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--project", default="", help="限定查询项目")
     parser.add_argument("--limit", type=int, default=8, help="每轮最多使用的证据数")
     parser.add_argument("--json", action="store_true", help="每轮输出一行 JSON")
+    parser.add_argument("--no-history", action="store_true", help="不记录本轮检索的用量计数")
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--repo", default="", help="库内缺证时只读本地 Git 根目录中的代码")
     source.add_argument("--doc", default="", help="库内缺证时只读指定的一篇需求或设计文档")
@@ -101,7 +108,8 @@ def main(argv: list[str]) -> int:
         converse(repo=resolve_memory_repo(args.memory_repo), project=args.project, limit=args.limit,
                  stream=sys.stdin, output=sys.stdout, interactive=sys.stdin.isatty(), json_output=args.json,
                  use_model=not args.no_llm,
-                 code_repo=args.repo, document=args.doc)
+                 code_repo=args.repo, document=args.doc,
+                 record_history=not args.no_history)
     except KeyboardInterrupt:
         return 130
     return 0
