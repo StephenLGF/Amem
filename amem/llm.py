@@ -77,8 +77,11 @@ def _model_timeout() -> int:
     return max(30, min(120, value))
 
 
-def complete_json(instruction: str, data: object) -> dict:
+def complete_json(instruction: str, data: object, *, retry: bool = False) -> dict:
     base, model, key = _model_settings()
+    # Only scheduled Moark auto jobs opt in. Preserve explicit model and provider choices.
+    if retry and model == "auto" and urlsplit(base).hostname == "api.moark.com":
+        model = os.environ.get("AMEM_MOARK_RETRY_MODEL", "").strip() or model
     if not base or not model:
         raise ModelError("配置 AMEM_LLM_BASE_URL 和 AMEM_LLM_MODEL 后才可调用模型")
     if urlsplit(base).hostname == "api.moark.com" and not key:

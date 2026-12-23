@@ -10,5 +10,6 @@ export AMEM_DISTILL_CHUNK_SIZE="${AMEM_DISTILL_CHUNK_SIZE:-12000}"
 export AMEM_DISTILL_MAX_CHUNKS="${AMEM_DISTILL_MAX_CHUNKS:-2}"
 # TB worker HTTP read timeout is 120s. Leave room to return the model error.
 export AMEM_LLM_TIMEOUT="${AMEM_LLM_TIMEOUT:-105}"
+export AMEM_MOARK_RETRY_MODEL="${AMEM_MOARK_RETRY_MODEL-DeepSeek-V4.1-Flash-1214}"
 cd "$REPO_ROOT"
 exec python3 -m amem.maintenance

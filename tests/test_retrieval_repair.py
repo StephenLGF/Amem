@@ -37,3 +37,23 @@ class RepairTests(unittest.TestCase):
             query_history.record(repo, command="search", query="beta", hits=0)
             query_history.record(repo, command="search", query="gamma", hits=1, disabled=True)
             self.assertEqual(query_history.usage(repo), {"queries": 2, "with_hits": 1})
+
+    def test_retry_model_stays_with_auto_and_same_provider(self):
+        import json
+        import os
+        from amem import llm
+        from unittest.mock import MagicMock
+        for base, model, retry, expected in (
+            ("https://api.moark.com/v1", "auto", False, "auto"),
+            ("https://api.moark.com/v1", "auto", True, "backup"),
+            ("https://api.moark.com/v1", "explicit", True, "explicit"),
+            ("https://other.invalid/v1", "auto", True, "auto"),
+        ):
+            opener = MagicMock()
+            opener.open.return_value.__enter__.return_value.read.return_value = (
+                b'{"choices":[{"message":{"content":"{}"}}]}')
+            with patch.dict(os.environ, AMEM_MOARK_RETRY_MODEL="backup"), \
+                 patch.object(llm, "_model_settings", return_value=(base, model, "fixture")), \
+                 patch.object(llm, "build_opener", return_value=opener):
+                llm.complete_json("test", {}, retry=retry)
+            self.assertEqual(json.loads(opener.open.call_args.args[0].data)["model"], expected)
