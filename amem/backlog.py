@@ -383,7 +383,8 @@ def distill_history(repo: Path, *, before: str, day: date | str, decision: Capac
     indexed_paths: set[str] = set()
     from amem.pipeline_log import record_event
     workers = min(len(rows), decision.concurrency, concurrency or decision.concurrency)
-    for row, facts, error in _source_results(repo, rows, completion, max(1, workers)):
+    results = _source_results(repo, rows, completion, workers) if rows else ()
+    for row, facts, error in results:
         claim = (row["path"], row["fingerprint"], now)
         parts = row["path"].split("/")
         agent = parts[1] if parts[0] == "history" and len(parts) > 2 else ("tb" if parts[0] == "tasks" else "")
