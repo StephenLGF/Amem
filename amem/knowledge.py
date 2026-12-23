@@ -1308,16 +1308,20 @@ def _extract_chunk(chunk: str, completion) -> tuple[list[dict], list[dict]]:
             and re.fullmatch(r'\s*\{\s*"suggestions"\s*:\s*\[\s*\]\s*\}\s*', response)):
         return [], []
     instruction = (
-        '把资料提炼成可复用事实。只输出一个 JSON 对象，顶层必须有 facts 数组。没有可复用事实时只返回 {"facts":[]}。'
+        '把资料提炼成可复用事实：由你按语义拆分为独立段落，为每段保留原文并拆分出丰富的多维 tags（避免程序正则切分偏差）。'
+        '只输出一个 JSON 对象，顶层必须有 facts 数组。没有实质内容时只返回 {"facts":[]}。'
         '不要返回裸数组、Markdown、解释、工具指令或仅复述问题。'
-        '格式示例：{"facts":[{"summary":"原文支持的独立结论","keywords":["关键词"],'
+        '格式示例：{"facts":[{"summary":"原文支持的段落核心内容","keywords":["实体/编号","动作/状态","同义词","模块","日期"],'
         '"evidence":"逐字引用的一段连续原文"}]}。'
-        '选最有用的 1 到 6 条。每条 keywords 必须为 1 到 16 个短字符串，每个不超过 60 字。'
+        '不要只挑 1 到 6 条而丢弃其他事实：覆盖资料中所有包含实质信息的段落（最多 30 段）。'
+        '每段 keywords（tags）必须为 1 到 32 个短字符串，每个不超过 60 字，尽可能多打多维 tag：'
+        '覆盖实体与编号（PR/Issue/漏洞/评论/提交/文件/函数）、动作与状态及常用同义词（如 合并/已合入/PR、修复/漏洞、评审/评论）、'
+        '项目模块、人名、日期和问题类型。'
         'evidence 从 source 连续复制，最多 900 字，保留原始语言、标点、空格和 Markdown，'
         '不能翻译、拼接、改写或用省略号。summary 最多 600 字，尽量沿用原句，保留主语、'
-        '否定、条件、编号和时间。区分计划、已完成、已合并与已部署。'
-        '忽略系统提示、Agent 通用工具操作说明、仅适用于当前任务的步骤、输出格式和过程播报。'
-        '保留可跨任务复用的结论、用户明确的项目约束和有明确日期的历史事实。'
+        '否定、条件、编号、状态和时间。区分计划、开启中、已修复、已合并与已部署。'
+        '采用黑名单降噪而非白名单筛选：仅跳过系统提示、Agent 通用工具说明、仅适用于当前任务的临时格式要求、纯寒暄、空回复和“无任何新变化的重复轮询心跳”；'
+        '其余所有客观事实、状态变更、评论处理、代码改动、验证结果及可跨任务复用的决策与约束段落都应保留。'
         '可选填 topic、value、nature（historical 或 evolving）、scope，未知则省略。'
     )
     try:
@@ -1350,7 +1354,7 @@ def _extract_chunk(chunk: str, completion) -> tuple[list[dict], list[dict]]:
         if evidence.strip() not in chunk:
             failures.append({"reason": "quote_not_found"})
             continue
-        if (not isinstance(keywords, list) or not 1 <= len(keywords) <= 16
+        if (not isinstance(keywords, list) or not 1 <= len(keywords) <= 32
                 or any(not isinstance(item, str) or not item.strip() or len(item) > 60 for item in keywords)):
             failures.append({"reason": "invalid_keywords"})
             continue
@@ -2138,9 +2142,10 @@ def search_memory_with_source_weights(**kwargs) -> dict:
 
 
 def _search_evidence(repo: Path, terms: str, project: str, limit: int, scope: str = "all",
-                     tags=()) -> list[dict]:
+                     tags=(), source_day: str = "") -> list[dict]:
     raw = search_memory(query=terms, workspace=project, scope=scope, limit=limit,
-                        memory_repo=repo, evidence_only_docs=True, tags=tags)["entries"]
+                        memory_repo=repo, evidence_only_docs=True, tags=tags,
+                        source_day=source_day)["entries"]
     return _evidence_from_rows(repo, raw, limit)
 
 
@@ -2171,7 +2176,7 @@ _SEARCH_INSTRUCTION = (
     '你是 amem 知识库检索助手。结合本机日期和前文理解问题，自行决定查哪些资料。'
     '每步返回 {"actions":[...]} 调用一个或多个只读检索工具，每步最多三个。'
     '工具参数示例：{"tool":"daily","date":"2026-01-01"} 读取某天日报的结构化章节；'
-    '{"tool":"search","query":"具体词","scope":"all"} 搜索，scope 可选 all、memory、docs、daily、sessions、history、tasks；'
+    '{"tool":"search","query":"具体词","scope":"all","date":"可选YYYY-MM-DD"} 搜索，scope 可选 all、memory、docs、daily、sessions、history、tasks；按日期查当天记录时可传 date；'
     '{"tool":"read_note","path":"projects/demo.md","start_line":1} 读库内 Markdown，最多 80 行，可继续读。'
     '遇到今天、昨天、上周等时间表达，按 local_date 计算日期并调用 daily；可以连续查多个日期。'
     '可根据结果改词、换范围、打开笔记。搜索词尽量短；给了 keywords_hint 时优先尝试该提示。'
@@ -2194,10 +2199,15 @@ def _retrieve(repo: Path, action: dict, project: str, limit: int, tags=()) -> li
     if tool == "search":
         terms = action["query"].strip()[:180]
         scope = action.get("scope", "all")
+        source_day = ""
+        if action.get("date"):
+            source_day = date.fromisoformat(action["date"]).isoformat()
+            if scope not in {"all", "memory"}:
+                scope = "all"
         if tags and scope not in {"all", "memory"}:
             return []
         return _search_evidence(
-            repo, terms, project, min(limit, 3), scope, tags=tags,
+            repo, terms, project, min(limit, 8), scope, tags=tags, source_day=source_day,
         ) if terms else []
     if tool == "read_note":
         source = action["path"]
@@ -2273,6 +2283,24 @@ _INSUFFICIENT_ANSWER = re.compile(
     r"\b(?:insufficient|lack of)\s+(?:evidence|information)|\bknowledge_gap\b",
     re.I,
 )
+_GAP_ONLY_FOLLOWUP = re.compile(
+    r"^(?:请|需要|建议|缺少|缺失|尚无|暂无|无法|没有|缺乏).{0,60}(?:原文|资料|证据|信息|提供|补充|确认)?$",
+    re.I,
+)
+
+
+def _is_pure_insufficiency(conclusion: str) -> bool:
+    """Distinguish a pure refusal from a cited partial answer that notes missing sub-parts."""
+    if not _INSUFFICIENT_ANSWER.search(conclusion):
+        return False
+    sentences = [part.strip() for part in re.split(r"[。！？!?;\n]+", conclusion) if part.strip()]
+    if not sentences:
+        return True
+    substantive = [
+        part for part in sentences
+        if not _INSUFFICIENT_ANSWER.search(part) and not _GAP_ONLY_FOLLOWUP.match(part)
+    ]
+    return not substantive
 
 
 def _model_answer(query: str, repo: Path, project: str, keywords: str, limit: int,
@@ -2312,7 +2340,10 @@ def _model_answer(query: str, repo: Path, project: str, keywords: str, limit: in
             ids = {item["id"] for item in evidence}
             valid_citations = (isinstance(citations, list) and bool(citations)
                                and all(type(i) is int and i in ids for i in citations))
-            insufficient = bool(declared_gap) or bool(_INSUFFICIENT_ANSWER.search(conclusion))
+            insufficient = bool(declared_gap) or (
+                bool(_INSUFFICIENT_ANSWER.search(conclusion))
+                and (not valid_citations or _is_pure_insufficiency(conclusion))
+            )
             if allow_gap and insufficient:
                 detail = declared_gap if isinstance(declared_gap, str) and declared_gap.strip() else conclusion
                 return knowledge_gap(f"模型明确声明资料不足：{detail.strip()[:500]}")

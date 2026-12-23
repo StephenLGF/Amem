@@ -1220,7 +1220,16 @@ def search_memory(
 
         if norm_scope in {"all", "sessions"} and (repo / "sessions").is_dir():
             session_count = 0
-            for md in sorted((repo / "sessions").glob("*.md"), reverse=True):
+            session_files = list(sorted((repo / "sessions").glob("*.md"), reverse=True))
+            inputs_dir = repo / "sessions" / "inputs"
+            if inputs_dir.is_dir():
+                input_files = sorted(
+                    inputs_dir.glob("*.md"),
+                    key=lambda p: p.stat().st_mtime,
+                    reverse=True,
+                )
+                session_files.extend(input_files)
+            for md in session_files:
                 if session_count >= source_limit:
                     break
                 rel = md.relative_to(repo).as_posix()
@@ -1236,8 +1245,18 @@ def search_memory(
                     score = _lexical_match_score(lower, fallback_terms)
                     if score <= 0:
                         continue
-                first_h1 = next((ln.lstrip("# ").strip() for ln in text.splitlines() if ln.startswith("# ")), md.stem)
-                add("session", rel, first_h1, str(md), score)
+                if rel.startswith("sessions/inputs/"):
+                    matched_lines = [
+                        ln.strip() for ln in text.splitlines()
+                        if ln.strip() and not ln.startswith("# ") and any(
+                            t in ln.lower() for t in (terms or fallback_terms)
+                        )
+                    ]
+                    snippet = " | ".join(matched_lines[:3])[:400] if matched_lines else text[:400]
+                    add("session", rel, snippet, str(md), score)
+                else:
+                    first_h1 = next((ln.lstrip("# ").strip() for ln in text.splitlines() if ln.startswith("# ")), md.stem)
+                    add("session", rel, first_h1, str(md), score)
                 session_count += 1
 
         if norm_scope in {"all", "history"} and (repo / "history" / "INDEX.md").is_file():

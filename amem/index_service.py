@@ -360,7 +360,16 @@ def _matches_field(document, tier, exact, concepts, identifiers) -> bool:
 
     if tier == "keyword":
         tags = set(normalize_tags(document.get("tags") or ()))
-        return " ".join(exact) in tags or set(exact).issubset(tags)
+        if " ".join(exact) in tags or set(exact).issubset(tags):
+            return True
+        if tags:
+            tag_blob = " ".join(sorted(tags))
+            if _formal_quote_score(tag_blob, exact, concepts, identifiers):
+                return True
+            if concepts and all(any(c in tag for tag in tags) for c in concepts):
+                if not identifiers or all(any(i in tag for tag in tags) for i in identifiers):
+                    return True
+        return False
     field = {"summary": "summary", "fragment": "quote"}.get(tier)
     return bool(field and _formal_quote_score(document[field], exact, concepts, identifiers))
 
