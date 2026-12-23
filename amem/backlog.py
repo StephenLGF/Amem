@@ -13,6 +13,7 @@ from pathlib import Path
 from amem.candidate_stage import stage_extracted
 from amem.knowledge import _clear_failure_queues, _index, _record_source_failure, _source_results
 from amem.llm import ModelError
+from amem.queue_repo import ingest_path_sql, select_backlog_sources
 from amem.redact import redact_text
 
 _STATE_SQL = """
@@ -281,7 +282,7 @@ def retry_status(repo: Path, *, before: str, config: BacklogConfig | None = None
 
 def _retry_counts(db: sqlite3.Connection, before: str, config: BacklogConfig, now: float) -> dict[str, int]:
     # sessions/inputs 只能由 staged ingest 专用路径处理，不计入历史重试。
-    not_ingest = "AND NOT (s.path GLOB 'sessions/inputs/*.md' AND s.path NOT GLOB 'sessions/inputs/*/*')"
+    not_ingest = f"AND NOT {ingest_path_sql('s')}"
     exhausted = db.execute(
         f"""SELECT COUNT(*) FROM source AS s
             WHERE s.source_day<? AND (s.state='failed' OR (s.state='pending' AND s.attempts>=?)) {not_ingest}""",
@@ -323,20 +324,11 @@ def _claim(repo: Path, before: str, day: str, decision: CapacityDecision,
             limit = min(limit, max(0, config.max_per_day - used))
         rows = []
         if limit:
-            rows = db.execute(
-                """SELECT s.* FROM source AS s
-                   LEFT JOIN backlog_retry AS r ON r.path=s.path AND r.fingerprint=s.fingerprint
-                   LEFT JOIN backlog_claim AS c ON c.path=s.path AND c.fingerprint=s.fingerprint
-                   WHERE (s.state='pending' OR s.redistill_requested=1) AND s.source_day<? AND s.attempts<?
-                     AND (s.redistill_requested=1 OR NOT EXISTS (SELECT 1 FROM fact f WHERE f.path=s.path))
-                     AND NOT (s.path GLOB 'sessions/inputs/*.md' AND s.path NOT GLOB 'sessions/inputs/*/*')
-                     AND (r.path IS NULL OR r.retry_after<=?)
-                     AND (c.path IS NULL OR c.claimed_at<=?)
-                   ORDER BY CASE WHEN EXISTS(SELECT 1 FROM failure_queue_1 q WHERE q.path=s.path AND q.fingerprint=s.fingerprint) THEN 0
-                                  WHEN EXISTS(SELECT 1 FROM failure_queue_2 q WHERE q.path=s.path AND q.fingerprint=s.fingerprint) THEN 1
-                                  ELSE 2 END,(s.state='pending') DESC,s.rowid ASC LIMIT ?""",
-                (before, config.max_attempts, now if retry_cutoff is None else retry_cutoff, lease_started_before, limit),
-            ).fetchall()
+            rows = select_backlog_sources(
+                db, before=before, max_attempts=config.max_attempts,
+                retry_after=now if retry_cutoff is None else retry_cutoff,
+                lease_started_before=lease_started_before, limit=limit,
+            )
             for row in rows:
                 db.execute(
                     """INSERT INTO backlog_claim(path,fingerprint,claimed_at) VALUES(?,?,?)

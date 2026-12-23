@@ -273,32 +273,9 @@ def _live_extraction_counts(repo: Path) -> tuple[int | None, int | None, int | N
     定时维护摘要由 run_scheduled 写入，没有 daily_since；队列按路径而非日期划分，
     与 maintenance.run_ingest_only / backlog 的口径一致。绝不创建或迁移索引。
     """
-    import sqlite3
-    from contextlib import closing
+    from amem.queue_repo import live_queue_counts
 
-    from amem.knowledge import _INGEST_PATH_SQL
-
-    database = repo / ".amem" / "knowledge.sqlite3"
-    if not database.is_file():
-        return None, None, None
-    try:
-        # A URI is required so mode=ro cannot create a missing database.
-        uri = database.resolve().as_uri() + "?mode=ro"
-        with closing(sqlite3.connect(uri, uri=True)) as connection:
-            cols = {r[1] for r in connection.execute("PRAGMA table_info(source)")}
-            queued = "(state='pending' OR redistill_requested=1)" if "redistill_requested" in cols else "state='pending'"
-            row = connection.execute(
-                f"""
-                SELECT count(CASE WHEN {queued} AND {_INGEST_PATH_SQL} THEN 1 END),
-                       count(CASE WHEN {queued} AND NOT {_INGEST_PATH_SQL} THEN 1 END),
-                       count(CASE WHEN state='awaiting_exam' THEN 1 END)
-                FROM source
-                """
-            ).fetchone()
-        return (int(row[0]), int(row[1]), int(row[2])) if row is not None else (None, None, None)
-    except (OSError, sqlite3.Error, TypeError, ValueError):
-        # Old, partial, corrupt, or unreadable indexes have no live counts.
-        return None, None, None
+    return live_queue_counts(repo)
 
 
 def _cmd_status(argv: list[str]) -> int:
